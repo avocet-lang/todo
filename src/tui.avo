@@ -1,3 +1,5 @@
+use std.fs
+use std.path
 use terminal.error as error
 use terminal.event as event
 use terminal.geometry as geometry
@@ -8,8 +10,17 @@ use terminal.tui.layout as layout
 use terminal.tui.widget as ui
 
 use model
+use ops
 use storage
 use tree
+
+pub enum Mode {
+    Browse
+    Add
+    Edit
+    ConfirmDelete
+    Filter
+}
 
 pub struct AppState {
     pub file_path: str
@@ -19,6 +30,16 @@ pub struct AppState {
     pub id_prefix: str = ""
     pub list_state: ui.ListState = ui.ListState { selected: Some(0) }
     pub show_help: bool = false
+    pub mode: Mode = Mode.Browse
+    pub form_field: i64 = 0
+    pub form_insert_shift: bool = false
+    pub delete_compact: bool = false
+    pub id_input: ui.TextInputState = ui.TextInputState { placeholder: "예: 0.5.0-0" }
+    pub title_input: ui.TextInputState = ui.TextInputState { placeholder: "한 줄 제목 입력..." }
+    pub memo_input: ui.TextInputState = ui.TextInputState { placeholder: "마크다운 메모 (Enter: 줄바꿈, Ctrl+S: 저장)" }
+    pub keyword_input: ui.TextInputState = ui.TextInputState { placeholder: "제목/메모 키워드..." }
+    pub prefix_input: ui.TextInputState = ui.TextInputState { placeholder: "예: 0.5 또는 0.1.0" }
+    pub load_error: bool = false
     pub status_message: str = ""
 }
 
@@ -29,7 +50,33 @@ pub enum Msg {
     ToggleExpand
     CollapseGroup
     ExpandGroup
+    ToggleCompleted
     ToggleHelp
+    OpenAdd
+    OpenInsertBefore
+    OpenInsertAfter
+    OpenEdit
+    OpenDelete
+    OpenDeleteCompact
+    MoveItemUp
+    MoveItemDown
+    OpenSearch
+    OpenPrefixFilter
+    ClearFilter
+    SaveNow
+    ConfirmDelete
+    CancelMode
+    FormNextField
+    FormPrevField
+    FormChar(str)
+    FormBackspace
+    FormDelete
+    FormLeft
+    FormRight
+    FormUp
+    FormDown
+    FormNewline
+    SubmitForm
     Quit
 }
 
@@ -53,6 +100,7 @@ pub fn init_state(file_path: str) -> AppState {
                 file_path: file_path,
                 items: [],
                 list_state: ui.ListState { selected: none },
+                load_error: true,
                 status_message: "오류: {msg}"
             }
         }
@@ -140,6 +188,211 @@ fn clamp_selection(state: AppState) -> AppState {
     return s
 }
 
+fn sync_form_focus(state: AppState) -> AppState {
+    let mut s = state
+    let in_form = match s.mode {
+        Mode.Add => true
+        Mode.Edit => true
+        _ => false
+    }
+    let in_filter = match s.mode {
+        Mode.Filter => true
+        _ => false
+    }
+    let f0 = in_form and s.form_field == 0
+    let f1 = in_form and s.form_field == 1
+    let f2 = in_form and s.form_field == 2
+    let fk = in_filter and s.form_field == 0
+    let fp = in_filter and s.form_field == 1
+    s.id_input = ui.TextInputState { value: s.id_input.value, cursor: s.id_input.cursor, placeholder: s.id_input.placeholder, focused: f0, selection_start: s.id_input.selection_start }
+    s.title_input = ui.TextInputState { value: s.title_input.value, cursor: s.title_input.cursor, placeholder: s.title_input.placeholder, focused: f1, selection_start: s.title_input.selection_start }
+    s.memo_input = ui.TextInputState { value: s.memo_input.value, cursor: s.memo_input.cursor, placeholder: s.memo_input.placeholder, focused: f2, selection_start: s.memo_input.selection_start }
+    s.keyword_input = ui.TextInputState { value: s.keyword_input.value, cursor: s.keyword_input.cursor, placeholder: s.keyword_input.placeholder, focused: fk, selection_start: s.keyword_input.selection_start }
+    s.prefix_input = ui.TextInputState { value: s.prefix_input.value, cursor: s.prefix_input.cursor, placeholder: s.prefix_input.placeholder, focused: fp, selection_start: s.prefix_input.selection_start }
+    return s
+}
+
+fn persist_items(state: AppState, next_items: [model.TodoItem], ok_msg: str) -> AppState {
+    let mut s = state
+    s.items = next_items
+    if s.load_error {
+        s.status_message = "오류: 로드 실패 상태여서 자동 저장을 건너뜀 (강제 저장: s)"
+        return clamp_selection(s)
+    }
+    match storage.save_todos(s.file_path, next_items) {
+        Ok(_) => {
+            s.status_message = ok_msg
+        }
+        Err(err) => {
+            s.status_message = "저장 실패: {err}"
+        }
+    }
+    return clamp_selection(s)
+}
+
+fn suggest_new_id(state: AppState) -> str {
+    let filtered = tree.filter_items(state.items, state.keyword, state.id_prefix)
+    let sel_idx = selected_item_index(state)
+    if sel_idx >= 0 and sel_idx < filtered.len {
+        let it = filtered[sel_idx]
+        return "{it.major}.{it.minor}.{it.patch}-{it.work + 1}"
+    }
+    return "0.1.0-0"
+}
+
+fn make_input_state(val: str, placeholder: str) -> ui.TextInputState {
+    let len = val.chars().len
+    return ui.TextInputState { value: val, cursor: len, placeholder: placeholder, focused: false }
+}
+
+fn memo_lines_with_cursor(value: str, cursor: i64) -> ([str], i64, i64) {
+    let chars = value.chars()
+    let c = if cursor < 0 {
+        0
+    } else if cursor > chars.len {
+        chars.len
+    } else {
+        cursor
+    }
+    let mut lines: [str] = []
+    let mut cur_line = ""
+    let mut row = 0
+    let mut col = 0
+    let mut cur_row = 0
+    let mut cur_col = 0
+    let mut i = 0
+
+    while i < chars.len {
+        if i == c {
+            cur_row = row
+            cur_col = col
+        }
+        let ch = chars[i]
+        if ch == "\n" {
+            lines.push(cur_line)
+            cur_line = ""
+            row += 1
+            col = 0
+        } else if ch != "\r" {
+            cur_line = cur_line + ch
+            col += 1
+        }
+        i += 1
+    }
+    if c == chars.len {
+        cur_row = row
+        cur_col = col
+    }
+    lines.push(cur_line)
+    return (lines, cur_row, cur_col)
+}
+
+fn memo_line_start_offset(lines: [str], target_row: i64) -> i64 {
+    let mut offset = 0
+    let mut r = 0
+    while r < target_row and r < lines.len {
+        offset += lines[r].chars().len + 1
+        r += 1
+    }
+    return offset
+}
+
+fn memo_move_line(state: ui.TextInputState, delta: i64) -> ui.TextInputState {
+    let info = memo_lines_with_cursor(state.value, state.cursor)
+    let lines = info.0
+    let cur_row = info.1
+    let cur_col = info.2
+    let target_row = cur_row + delta
+    if target_row < 0 or target_row >= lines.len {
+        return state
+    }
+    let target_len = lines[target_row].chars().len
+    let next_col = if cur_col < target_len {
+        cur_col
+    } else {
+        target_len
+    }
+    let next_cursor = memo_line_start_offset(lines, target_row) + next_col
+    return ui.TextInputState {
+        value: state.value,
+        cursor: next_cursor,
+        placeholder: state.placeholder,
+        focused: state.focused,
+        selection_start: none
+    }
+}
+
+fn build_memo_editor_node(state: ui.TextInputState, visible_rows: i64, accent: style.Style, dim_st: style.Style) -> ui.Node<Msg> {
+    let rows = if visible_rows > 0 {
+        visible_rows
+    } else {
+        1
+    }
+    let mut constraints: [layout.Constraint] = []
+    let mut children: [ui.Node<Msg>] = []
+
+    if state.value.is_empty() and not state.focused {
+        constraints.push(layout.Constraint.Fixed(1))
+        children.push(ui.styled_text<Msg>(state.placeholder, dim_st))
+        return ui.column_with(layout.Layout { constraints: constraints, spacing: 0 }, children)
+    }
+
+    let info = memo_lines_with_cursor(state.value, state.cursor)
+    let lines = info.0
+    let cur_row = info.1
+    let cur_col = info.2
+
+    let mut start_row = 0
+    if cur_row >= rows {
+        start_row = cur_row - rows + 1
+    }
+    let end_row = if start_row + rows < lines.len {
+        start_row + rows
+    } else {
+        lines.len
+    }
+
+    let mut r = start_row
+    while r < end_row {
+        let mut txt = lines[r]
+        let st = if state.focused and r == cur_row {
+            let cs = txt.chars()
+            let col = if cur_col < 0 {
+                0
+            } else if cur_col > cs.len {
+                cs.len
+            } else {
+                cur_col
+            }
+            let left = cs.slice(0, col).join("")
+            let right = cs.slice(col, cs.len).join("")
+            txt = "{left}|{right}"
+            accent
+        } else {
+            style.default_style()
+        }
+        constraints.push(layout.Constraint.Fixed(1))
+        children.push(ui.styled_text<Msg>(txt, st))
+        r += 1
+    }
+
+    return ui.column_with(layout.Layout { constraints: constraints, spacing: 0 }, children)
+}
+
+fn select_node_by_key(state: AppState, key: str) -> AppState {
+    let mut s = state
+    let nodes = visible_nodes(s)
+    let mut i = 0
+    while i < nodes.len {
+        if nodes[i].key == key {
+            s.list_state = ui.ListState { selected: Some(i), scroll_offset: s.list_state.scroll_offset }
+            return s
+        }
+        i += 1
+    }
+    return clamp_selection(s)
+}
+
 pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
     let mut s = state
     match msg {
@@ -160,9 +413,13 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
                 Some(i) => i
                 none => -1
             }
-            if idx >= 0 and idx < nodes.len and nodes[idx].is_group {
-                s.collapsed_keys = tree.toggle_group(s.collapsed_keys, nodes[idx].key)
-                s = clamp_selection(s)
+            if idx >= 0 and idx < nodes.len {
+                if nodes[idx].is_group {
+                    s.collapsed_keys = tree.toggle_group(s.collapsed_keys, nodes[idx].key)
+                    s = clamp_selection(s)
+                } else {
+                    return update(s, Msg.ToggleCompleted)
+                }
             }
             return app.Transition.Continue(s)
         }
@@ -196,9 +453,500 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
             }
             return app.Transition.Continue(s)
         }
+        Msg.ToggleCompleted => {
+            let filtered = tree.filter_items(s.items, s.keyword, s.id_prefix)
+            let sel_idx = selected_item_index(s)
+            if sel_idx >= 0 and sel_idx < filtered.len {
+                let it = filtered[sel_idx]
+                match ops.toggle_completed(s.items, it.major, it.minor, it.patch, it.work) {
+                    Ok(next) => {
+                        let label = if it.completed {
+                            "미완료"
+                        } else {
+                            "완료"
+                        }
+                        s = persist_items(s, next, "{model.format_id(it)} -> {label}")
+                    }
+                    Err(err) => {
+                        s.status_message = err
+                    }
+                }
+            }
+            return app.Transition.Continue(s)
+        }
         Msg.ToggleHelp => {
             s.show_help = not s.show_help
             return app.Transition.Continue(s)
+        }
+        Msg.OpenAdd => {
+            s.show_help = false
+            s.mode = Mode.Add
+            s.form_field = 1
+            s.form_insert_shift = false
+            s.id_input = make_input_state(suggest_new_id(s), s.id_input.placeholder)
+            s.title_input = make_input_state("", s.title_input.placeholder)
+            s.memo_input = make_input_state("", s.memo_input.placeholder)
+            return app.Transition.Continue(sync_form_focus(s))
+        }
+        Msg.OpenInsertBefore => {
+            let filtered = tree.filter_items(s.items, s.keyword, s.id_prefix)
+            let sel_idx = selected_item_index(s)
+            if sel_idx >= 0 and sel_idx < filtered.len {
+                let it = filtered[sel_idx]
+                s.show_help = false
+                s.mode = Mode.Add
+                s.form_field = 1
+                s.form_insert_shift = true
+                s.id_input = make_input_state(model.format_id(it), s.id_input.placeholder)
+                s.title_input = make_input_state("", s.title_input.placeholder)
+                s.memo_input = make_input_state("", s.memo_input.placeholder)
+                return app.Transition.Continue(sync_form_focus(s))
+            }
+            s.status_message = "삽입 기준 작업 항목을 선택하세요."
+            return app.Transition.Continue(s)
+        }
+        Msg.OpenInsertAfter => {
+            let filtered = tree.filter_items(s.items, s.keyword, s.id_prefix)
+            let sel_idx = selected_item_index(s)
+            if sel_idx >= 0 and sel_idx < filtered.len {
+                let it = filtered[sel_idx]
+                s.show_help = false
+                s.mode = Mode.Add
+                s.form_field = 1
+                s.form_insert_shift = true
+                s.id_input = make_input_state("{it.major}.{it.minor}.{it.patch}-{it.work + 1}", s.id_input.placeholder)
+                s.title_input = make_input_state("", s.title_input.placeholder)
+                s.memo_input = make_input_state("", s.memo_input.placeholder)
+                return app.Transition.Continue(sync_form_focus(s))
+            }
+            s.status_message = "삽입 기준 작업 항목을 선택하세요."
+            return app.Transition.Continue(s)
+        }
+        Msg.OpenEdit => {
+            let filtered = tree.filter_items(s.items, s.keyword, s.id_prefix)
+            let sel_idx = selected_item_index(s)
+            if sel_idx >= 0 and sel_idx < filtered.len {
+                let it = filtered[sel_idx]
+                s.show_help = false
+                s.mode = Mode.Edit
+                s.form_field = 1
+                s.form_insert_shift = false
+                s.id_input = make_input_state(model.format_id(it), s.id_input.placeholder)
+                s.title_input = make_input_state(it.title, s.title_input.placeholder)
+                s.memo_input = make_input_state(it.memo.replace("\r\n", "\n"), s.memo_input.placeholder)
+                return app.Transition.Continue(sync_form_focus(s))
+            }
+            s.status_message = "편집할 작업 항목을 선택하세요."
+            return app.Transition.Continue(s)
+        }
+        Msg.OpenDelete => {
+            let sel_idx = selected_item_index(s)
+            if sel_idx >= 0 {
+                s.show_help = false
+                s.delete_compact = false
+                s.mode = Mode.ConfirmDelete
+                return app.Transition.Continue(sync_form_focus(s))
+            }
+            s.status_message = "삭제할 작업 항목을 선택하세요."
+            return app.Transition.Continue(s)
+        }
+        Msg.OpenDeleteCompact => {
+            let sel_idx = selected_item_index(s)
+            if sel_idx >= 0 {
+                s.show_help = false
+                s.delete_compact = true
+                s.mode = Mode.ConfirmDelete
+                return app.Transition.Continue(sync_form_focus(s))
+            }
+            s.status_message = "삭제할 작업 항목을 선택하세요."
+            return app.Transition.Continue(s)
+        }
+        Msg.MoveItemUp => {
+            let filtered = tree.filter_items(s.items, s.keyword, s.id_prefix)
+            let sel_idx = selected_item_index(s)
+            if sel_idx >= 0 and sel_idx < filtered.len {
+                let it = filtered[sel_idx]
+                let all_sorted = model.sort_items(s.items)
+                let cur_pos = match ops.find_index(all_sorted, it.major, it.minor, it.patch, it.work) {
+                    Some(p) => p
+                    none => -1
+                }
+                if cur_pos > 0 {
+                    let prev_key = model.format_id(all_sorted[cur_pos - 1])
+                    match ops.move_up(s.items, it.major, it.minor, it.patch, it.work) {
+                        Ok(next) => {
+                            s = persist_items(s, next, "위로 이동: {prev_key}")
+                            s = select_node_by_key(s, prev_key)
+                        }
+                        Err(err) => {
+                            s.status_message = err
+                        }
+                    }
+                }
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.MoveItemDown => {
+            let filtered = tree.filter_items(s.items, s.keyword, s.id_prefix)
+            let sel_idx = selected_item_index(s)
+            if sel_idx >= 0 and sel_idx < filtered.len {
+                let it = filtered[sel_idx]
+                let all_sorted = model.sort_items(s.items)
+                let cur_pos = match ops.find_index(all_sorted, it.major, it.minor, it.patch, it.work) {
+                    Some(p) => p
+                    none => -1
+                }
+                if cur_pos >= 0 and cur_pos < all_sorted.len - 1 {
+                    let next_key = model.format_id(all_sorted[cur_pos + 1])
+                    match ops.move_down(s.items, it.major, it.minor, it.patch, it.work) {
+                        Ok(next) => {
+                            s = persist_items(s, next, "아래로 이동: {next_key}")
+                            s = select_node_by_key(s, next_key)
+                        }
+                        Err(err) => {
+                            s.status_message = err
+                        }
+                    }
+                }
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.OpenSearch => {
+            s.show_help = false
+            s.mode = Mode.Filter
+            s.form_field = 0
+            s.keyword_input = make_input_state(s.keyword, s.keyword_input.placeholder)
+            s.prefix_input = make_input_state(s.id_prefix, s.prefix_input.placeholder)
+            return app.Transition.Continue(sync_form_focus(s))
+        }
+        Msg.OpenPrefixFilter => {
+            s.show_help = false
+            s.mode = Mode.Filter
+            s.form_field = 1
+            s.keyword_input = make_input_state(s.keyword, s.keyword_input.placeholder)
+            s.prefix_input = make_input_state(s.id_prefix, s.prefix_input.placeholder)
+            return app.Transition.Continue(sync_form_focus(s))
+        }
+        Msg.ClearFilter => {
+            s.keyword = ""
+            s.id_prefix = ""
+            s.keyword_input = make_input_state("", s.keyword_input.placeholder)
+            s.prefix_input = make_input_state("", s.prefix_input.placeholder)
+            s.status_message = "필터 초기화됨"
+            s = clamp_selection(s)
+            return app.Transition.Continue(s)
+        }
+        Msg.SaveNow => {
+            match storage.save_todos(s.file_path, s.items) {
+                Ok(_) => {
+                    s.load_error = false
+                    s.status_message = "저장 완료: {s.file_path} ({s.items.len}개)"
+                }
+                Err(err) => {
+                    s.status_message = "저장 실패: {err}"
+                }
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.ConfirmDelete => {
+            let filtered = tree.filter_items(s.items, s.keyword, s.id_prefix)
+            let sel_idx = selected_item_index(s)
+            if sel_idx >= 0 and sel_idx < filtered.len {
+                let it = filtered[sel_idx]
+                let id_str = model.format_id(it)
+                let res = if s.delete_compact {
+                    ops.delete_and_compact(s.items, it.major, it.minor, it.patch, it.work)
+                } else {
+                    ops.delete_item(s.items, it.major, it.minor, it.patch, it.work)
+                }
+                let action_msg = if s.delete_compact {
+                    "삭제+당기기: {id_str}"
+                } else {
+                    "삭제됨: {id_str}"
+                }
+                match res {
+                    Ok(next) => {
+                        s.mode = Mode.Browse
+                        s.delete_compact = false
+                        s = persist_items(s, next, action_msg)
+                    }
+                    Err(err) => {
+                        s.mode = Mode.Browse
+                        s.delete_compact = false
+                        s.status_message = err
+                    }
+                }
+            } else {
+                s.mode = Mode.Browse
+                s.delete_compact = false
+            }
+            return app.Transition.Continue(sync_form_focus(s))
+        }
+        Msg.CancelMode => {
+            s.mode = Mode.Browse
+            s.show_help = false
+            return app.Transition.Continue(sync_form_focus(s))
+        }
+        Msg.FormNextField => {
+            let is_filter = match s.mode {
+                Mode.Filter => true
+                _ => false
+            }
+            let is_edit = match s.mode {
+                Mode.Edit => true
+                _ => false
+            }
+            if is_filter {
+                s.form_field = if s.form_field == 0 {
+                    1
+                } else {
+                    0
+                }
+            } else if is_edit {
+                s.form_field = if s.form_field == 1 {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                s.form_field = (s.form_field + 1) % 3
+            }
+            return app.Transition.Continue(sync_form_focus(s))
+        }
+        Msg.FormPrevField => {
+            let is_filter = match s.mode {
+                Mode.Filter => true
+                _ => false
+            }
+            let is_edit = match s.mode {
+                Mode.Edit => true
+                _ => false
+            }
+            if is_filter {
+                s.form_field = if s.form_field == 1 {
+                    0
+                } else {
+                    1
+                }
+            } else if is_edit {
+                s.form_field = if s.form_field == 2 {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                s.form_field = (s.form_field + 2) % 3
+            }
+            return app.Transition.Continue(sync_form_focus(s))
+        }
+        Msg.FormChar(ch) => {
+            let is_filter = match s.mode {
+                Mode.Filter => true
+                _ => false
+            }
+            if is_filter {
+                if s.form_field == 0 {
+                    s.keyword_input = ui.text_input_insert(s.keyword_input, ch)
+                    s.keyword = s.keyword_input.value
+                } else {
+                    s.prefix_input = ui.text_input_insert(s.prefix_input, ch)
+                    s.id_prefix = s.prefix_input.value
+                }
+                return app.Transition.Continue(clamp_selection(s))
+            }
+            if s.form_field == 0 {
+                s.id_input = ui.text_input_insert(s.id_input, ch)
+            } else if s.form_field == 1 {
+                s.title_input = ui.text_input_insert(s.title_input, ch)
+            } else {
+                s.memo_input = ui.text_input_insert(s.memo_input, ch)
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.FormBackspace => {
+            let is_filter = match s.mode {
+                Mode.Filter => true
+                _ => false
+            }
+            if is_filter {
+                if s.form_field == 0 {
+                    s.keyword_input = ui.text_input_backspace(s.keyword_input)
+                    s.keyword = s.keyword_input.value
+                } else {
+                    s.prefix_input = ui.text_input_backspace(s.prefix_input)
+                    s.id_prefix = s.prefix_input.value
+                }
+                return app.Transition.Continue(clamp_selection(s))
+            }
+            if s.form_field == 0 {
+                s.id_input = ui.text_input_backspace(s.id_input)
+            } else if s.form_field == 1 {
+                s.title_input = ui.text_input_backspace(s.title_input)
+            } else {
+                s.memo_input = ui.text_input_backspace(s.memo_input)
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.FormDelete => {
+            let is_filter = match s.mode {
+                Mode.Filter => true
+                _ => false
+            }
+            if is_filter {
+                if s.form_field == 0 {
+                    s.keyword_input = ui.text_input_delete(s.keyword_input)
+                    s.keyword = s.keyword_input.value
+                } else {
+                    s.prefix_input = ui.text_input_delete(s.prefix_input)
+                    s.id_prefix = s.prefix_input.value
+                }
+                return app.Transition.Continue(clamp_selection(s))
+            }
+            if s.form_field == 0 {
+                s.id_input = ui.text_input_delete(s.id_input)
+            } else if s.form_field == 1 {
+                s.title_input = ui.text_input_delete(s.title_input)
+            } else {
+                s.memo_input = ui.text_input_delete(s.memo_input)
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.FormLeft => {
+            let is_filter = match s.mode {
+                Mode.Filter => true
+                _ => false
+            }
+            if is_filter {
+                if s.form_field == 0 {
+                    s.keyword_input = ui.text_input_move_left(s.keyword_input)
+                } else {
+                    s.prefix_input = ui.text_input_move_left(s.prefix_input)
+                }
+                return app.Transition.Continue(s)
+            }
+            if s.form_field == 0 {
+                s.id_input = ui.text_input_move_left(s.id_input)
+            } else if s.form_field == 1 {
+                s.title_input = ui.text_input_move_left(s.title_input)
+            } else {
+                s.memo_input = ui.text_input_move_left(s.memo_input)
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.FormRight => {
+            let is_filter = match s.mode {
+                Mode.Filter => true
+                _ => false
+            }
+            if is_filter {
+                if s.form_field == 0 {
+                    s.keyword_input = ui.text_input_move_right(s.keyword_input)
+                } else {
+                    s.prefix_input = ui.text_input_move_right(s.prefix_input)
+                }
+                return app.Transition.Continue(s)
+            }
+            if s.form_field == 0 {
+                s.id_input = ui.text_input_move_right(s.id_input)
+            } else if s.form_field == 1 {
+                s.title_input = ui.text_input_move_right(s.title_input)
+            } else {
+                s.memo_input = ui.text_input_move_right(s.memo_input)
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.FormUp => {
+            if s.form_field == 2 {
+                s.memo_input = memo_move_line(s.memo_input, -1)
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.FormDown => {
+            if s.form_field == 2 {
+                s.memo_input = memo_move_line(s.memo_input, 1)
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.FormNewline => {
+            if s.form_field == 2 {
+                s.memo_input = ui.text_input_insert(s.memo_input, "\n")
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.SubmitForm => {
+            let is_filter = match s.mode {
+                Mode.Filter => true
+                _ => false
+            }
+            if is_filter {
+                s.keyword = s.keyword_input.value.trim()
+                s.id_prefix = s.prefix_input.value.trim()
+                s.mode = Mode.Browse
+                s.status_message = filter_summary(s)
+                s = clamp_selection(s)
+                return app.Transition.Continue(sync_form_focus(s))
+            }
+            let title = s.title_input.value.trim()
+            if title.is_empty() {
+                s.status_message = "제목(title)을 입력하세요."
+                return app.Transition.Continue(s)
+            }
+            let memo = s.memo_input.value
+            let parsed = model.parse_id(s.id_input.value)
+            let parts = match parsed {
+                Ok(p) => p
+                Err(err) => {
+                    s.status_message = err
+                    return app.Transition.Continue(s)
+                }
+            }
+            match s.mode {
+                Mode.Add => {
+                    let new_item = model.TodoItem {
+                        major: parts.0,
+                        minor: parts.1,
+                        patch: parts.2,
+                        work: parts.3,
+                        title: title,
+                        memo: memo,
+                        completed: false
+                    }
+                    let res = if s.form_insert_shift {
+                        ops.insert_with_shift(s.items, new_item)
+                    } else {
+                        ops.add_item(s.items, new_item)
+                    }
+                    let label = if s.form_insert_shift {
+                        "삽입됨(+1 shift): {model.format_id(new_item)}"
+                    } else {
+                        "추가됨: {model.format_id(new_item)}"
+                    }
+                    match res {
+                        Ok(next) => {
+                            s.mode = Mode.Browse
+                            s.form_insert_shift = false
+                            s = persist_items(s, next, label)
+                            s = select_node_by_key(s, model.format_id(new_item))
+                        }
+                        Err(err) => {
+                            s.status_message = err
+                        }
+                    }
+                }
+                Mode.Edit => {
+                    match ops.edit_item(s.items, parts.0, parts.1, parts.2, parts.3, title, memo) {
+                        Ok(next) => {
+                            s.mode = Mode.Browse
+                            s = persist_items(s, next, "수정됨: {parts.0}.{parts.1}.{parts.2}-{parts.3}")
+                        }
+                        Err(err) => {
+                            s.status_message = err
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return app.Transition.Continue(sync_form_focus(s))
         }
         Msg.Quit => return app.Transition.Exit(s)
     }
@@ -297,9 +1045,15 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
         [tree_pane, detail_pane]
     )
 
-    let footer = ui.styled_text<Msg>(
-        "Up/Down: 이동 | Left/Right/Space/Enter: 접기·펼치기 | ?: 도움말 | q/Esc: 종료 | {state.status_message}",
+    let is_error_msg = state.status_message.starts_with("오류:") or state.status_message.starts_with("저장 실패:")
+    let footer_st = if is_error_msg {
+        style.fg(style.default_style(), style.Color.BrightRed)
+    } else {
         dim_st
+    }
+    let footer = ui.styled_text<Msg>(
+        "a:추가 i/o:삽입 e:편집 d/D:삭제 J/K:이동 /:검색 f:필터 s:저장 ?:도움말 q:종료 | {state.status_message}",
+        footer_st
     )
 
     let main_screen = ui.block_with(
@@ -326,16 +1080,182 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
         ]
     )
 
+    let is_form_modal = match state.mode {
+        Mode.Add => true
+        Mode.Edit => true
+        _ => false
+    }
+    if is_form_modal {
+        let modal_title = match state.mode {
+            Mode.Edit => "Edit Task"
+            _ => "Add Task"
+        }
+        let id_border = if state.form_field == 0 {
+            accent
+        } else {
+            border_st
+        }
+        let title_border = if state.form_field == 1 {
+            accent
+        } else {
+            border_st
+        }
+        let memo_border = if state.form_field == 2 {
+            accent
+        } else {
+            border_st
+        }
+        let memo_editor = build_memo_editor_node(state.memo_input, 6, style.default_style(), dim_st)
+        let memo_info = memo_lines_with_cursor(state.memo_input.value, state.memo_input.cursor)
+        let memo_title = "Memo (Markdown | Ln {memo_info.1 + 1}, Col {memo_info.2 + 1} | Enter=줄바꿈)"
+        let form_body = ui.column_with(
+            layout.Layout {
+                constraints: [
+                    layout.Constraint.Fixed(3),
+                    layout.Constraint.Fixed(3),
+                    layout.Constraint.Fixed(8),
+                    layout.Constraint.Fixed(1),
+                    layout.Constraint.Fixed(1)
+                ],
+                spacing: 0
+            },
+            [
+                ui.block_with(ui.Block { title: Some("ID (<major>.<minor>.<patch>-<work>)"), border: ui.BorderStyle.Rounded, border_style: id_border }, [ui.text_input(state.id_input)]),
+                ui.block_with(ui.Block { title: Some("Title"), border: ui.BorderStyle.Rounded, border_style: title_border }, [ui.text_input(state.title_input)]),
+                ui.block_with(ui.Block { title: Some(memo_title), border: ui.BorderStyle.Rounded, border_style: memo_border }, [memo_editor]),
+                ui.styled_text<Msg>(state.status_message, style.fg(style.default_style(), style.Color.BrightRed)),
+                ui.row_with(
+                    layout.Layout {
+                        constraints: [layout.Constraint.Fixed(14), layout.Constraint.Fixed(14), layout.Constraint.Fill(1)],
+                        spacing: 1
+                    },
+                    [
+                        ui.button("Save (Ctrl+S)", Msg.SubmitForm, true, accent),
+                        ui.button("Cancel (Esc)", Msg.CancelMode, false, border_st),
+                        ui.styled_text<Msg>("Tab: 칸 이동 | Up/Down: 메모 줄 이동", dim_st)
+                    ]
+                )
+            ]
+        )
+        return ui.modal(
+            ui.Modal {
+                title: Some(modal_title),
+                width: layout.Constraint.Percentage(80),
+                height: layout.Constraint.Fixed(18),
+                backdrop_style: dim_st
+            },
+            form_body
+        )
+    }
+
+    let is_delete_modal = match state.mode {
+        Mode.ConfirmDelete => true
+        _ => false
+    }
+    if is_delete_modal {
+        let sel_idx = selected_item_index(state)
+        let target_txt = if sel_idx >= 0 and sel_idx < filtered.len {
+            let it = filtered[sel_idx]
+            "{model.format_id(it)} {it.title}"
+        } else {
+            ""
+        }
+        let msg_node = ui.paragraph<Msg>(ui.Paragraph {
+            text: "다음 항목을 삭제하시겠습니까?\n\n{target_txt}",
+            wrap: ui.WrapMode.Word
+        })
+        let btns = ui.row_with(
+            layout.Layout {
+                constraints: [layout.Constraint.Fixed(16), layout.Constraint.Fixed(14), layout.Constraint.Fill(1)],
+                spacing: 1
+            },
+            [
+                ui.button("Delete (y/Enter)", Msg.ConfirmDelete, true, style.fg(style.default_style(), style.Color.BrightRed)),
+                ui.button("Cancel (n/Esc)", Msg.CancelMode, false, border_st),
+                ui.styled_text<Msg>("", dim_st)
+            ]
+        )
+        return ui.modal(
+            ui.Modal {
+                title: Some("Confirm Delete"),
+                width: layout.Constraint.Percentage(60),
+                height: layout.Constraint.Fixed(8),
+                backdrop_style: dim_st
+            },
+            ui.column_with(
+                layout.Layout {
+                    constraints: [layout.Constraint.Fill(1), layout.Constraint.Fixed(1)],
+                    spacing: 0
+                },
+                [msg_node, btns]
+            )
+        )
+    }
+
+    let is_filter_modal = match state.mode {
+        Mode.Filter => true
+        _ => false
+    }
+    if is_filter_modal {
+        let kw_border = if state.form_field == 0 {
+            accent
+        } else {
+            border_st
+        }
+        let pf_border = if state.form_field == 1 {
+            accent
+        } else {
+            border_st
+        }
+        let filter_body = ui.column_with(
+            layout.Layout {
+                constraints: [
+                    layout.Constraint.Fixed(3),
+                    layout.Constraint.Fixed(3),
+                    layout.Constraint.Fixed(1),
+                    layout.Constraint.Fixed(1)
+                ],
+                spacing: 0
+            },
+            [
+                ui.block_with(ui.Block { title: Some("Keyword (title / memo)"), border: ui.BorderStyle.Rounded, border_style: kw_border }, [ui.text_input(state.keyword_input)]),
+                ui.block_with(ui.Block { title: Some("ID Prefix (예: 0.1 / 0.1.0)"), border: ui.BorderStyle.Rounded, border_style: pf_border }, [ui.text_input(state.prefix_input)]),
+                ui.styled_text<Msg>("매칭 항목: {filtered.len}개 | {filter_summary(state)}", dim_st),
+                ui.row_with(
+                    layout.Layout {
+                        constraints: [layout.Constraint.Fixed(14), layout.Constraint.Fixed(12), layout.Constraint.Fixed(12), layout.Constraint.Fill(1)],
+                        spacing: 1
+                    },
+                    [
+                        ui.button("Apply (Enter)", Msg.SubmitForm, true, accent),
+                        ui.button("Clear (c)", Msg.ClearFilter, false, border_st),
+                        ui.button("Close (Esc)", Msg.CancelMode, false, border_st),
+                        ui.styled_text<Msg>("Tab: 칸 이동", dim_st)
+                    ]
+                )
+            ]
+        )
+        return ui.modal(
+            ui.Modal {
+                title: Some("Search & Filter"),
+                width: layout.Constraint.Percentage(70),
+                height: layout.Constraint.Fixed(10),
+                backdrop_style: dim_st
+            },
+            filter_body
+        )
+    }
+
     if state.show_help {
         let help_text = ui.paragraph<Msg>(ui.Paragraph {
-            text: "Avocet TODO 단축키\n\n- Up / Down: 트리 항목 이동\n- Enter / Space: 그룹 접기·펼치기 토글\n- Left / Right: 그룹 접기 / 펼치기\n- ? / h: 도움말 열기·닫기\n- q / Esc / Ctrl+C: 닫기 또는 종료",
+            text: "Avocet TODO 단축키\n\n- Up / Down: 트리 이동 | Left / Right: 접기 / 펼치기\n- Enter / Space: 그룹·완료 토글 | x: 완료 토글\n- a: 추가 | i / o: 앞·뒤 중간 삽입(+1 shift)\n- e: 편집 | d: 삭제 | D: 삭제 후 번호 당기기\n- K / J (Alt+Up/Down): 항목 위·아래 이동\n- / : 검색어 | f: 번호 필터 | c: 필터 초기화 | s: 저장\n- ? / h: 도움말 | q / Esc / Ctrl+C: 닫기·종료",
             wrap: ui.WrapMode.Word
         })
         return ui.modal(
             ui.Modal {
                 title: Some("Help"),
-                width: layout.Constraint.Percentage(60),
-                height: layout.Constraint.Fixed(11),
+                width: layout.Constraint.Percentage(70),
+                height: layout.Constraint.Fixed(15),
                 backdrop_style: dim_st
             },
             ui.column([help_text, ui.button("Close", Msg.ToggleHelp, true, accent)])
@@ -349,7 +1269,33 @@ pub fn map_event(state: AppState, ev: event.Event) -> Msg? {
     if event.is_ctrl_c(ev) {
         return Some(Msg.Quit)
     }
+    let in_form = match state.mode {
+        Mode.Add => true
+        Mode.Edit => true
+        Mode.Filter => true
+        _ => false
+    }
+    let in_delete = match state.mode {
+        Mode.ConfirmDelete => true
+        _ => false
+    }
     match ev {
+        event.Event.Paste(txt) => {
+            if in_form {
+                let is_memo = match state.mode {
+                    Mode.Add => state.form_field == 2
+                    Mode.Edit => state.form_field == 2
+                    _ => false
+                }
+                let clean = if is_memo {
+                    txt.replace("\r\n", "\n").replace("\r", "\n")
+                } else {
+                    txt.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+                }
+                return Some(Msg.FormChar(clean))
+            }
+            return none
+        }
         event.Event.Key(k) => {
             let is_press = match k.kind {
                 event.KeyEventKind.Release => false
@@ -358,6 +1304,64 @@ pub fn map_event(state: AppState, ev: event.Event) -> Msg? {
             if not is_press {
                 return none
             }
+            if in_form {
+                match k.code {
+                    event.KeyCode.Esc => return Some(Msg.CancelMode)
+                    event.KeyCode.Tab => return Some(Msg.FormNextField)
+                    event.KeyCode.BackTab => return Some(Msg.FormPrevField)
+                    event.KeyCode.Backspace => return Some(Msg.FormBackspace)
+                    event.KeyCode.Delete => return Some(Msg.FormDelete)
+                    event.KeyCode.Left => return Some(Msg.FormLeft)
+                    event.KeyCode.Right => return Some(Msg.FormRight)
+                    event.KeyCode.Up => return Some(Msg.FormUp)
+                    event.KeyCode.Down => return Some(Msg.FormDown)
+                    event.KeyCode.Enter => {
+                        let is_memo = match state.mode {
+                            Mode.Add => state.form_field == 2
+                            Mode.Edit => state.form_field == 2
+                            _ => false
+                        }
+                        if is_memo {
+                            return Some(Msg.FormNewline)
+                        }
+                        return Some(Msg.SubmitForm)
+                    }
+                    event.KeyCode.Char(ch) => {
+                        let is_memo = match state.mode {
+                            Mode.Add => state.form_field == 2
+                            Mode.Edit => state.form_field == 2
+                            _ => false
+                        }
+                        if k.modifiers.ctrl and ch == "s" {
+                            return Some(Msg.SubmitForm)
+                        }
+                        if is_memo and (ch == "\n" or ch == "\r" or (k.modifiers.ctrl and (ch == "j" or ch == "J"))) {
+                            return Some(Msg.FormNewline)
+                        }
+                        if not k.modifiers.ctrl and not k.modifiers.alt {
+                            return Some(Msg.FormChar(ch))
+                        }
+                        return none
+                    }
+                    _ => return none
+                }
+            }
+            if in_delete {
+                match k.code {
+                    event.KeyCode.Esc => return Some(Msg.CancelMode)
+                    event.KeyCode.Enter => return Some(Msg.ConfirmDelete)
+                    event.KeyCode.Char(ch) => {
+                        if ch == "y" or ch == "Y" {
+                            return Some(Msg.ConfirmDelete)
+                        }
+                        if ch == "n" or ch == "N" {
+                            return Some(Msg.CancelMode)
+                        }
+                        return none
+                    }
+                    _ => return none
+                }
+            }
             match k.code {
                 event.KeyCode.Esc => {
                     if state.show_help {
@@ -365,8 +1369,18 @@ pub fn map_event(state: AppState, ev: event.Event) -> Msg? {
                     }
                     return Some(Msg.Quit)
                 }
-                event.KeyCode.Up => return Some(Msg.MoveUp)
-                event.KeyCode.Down => return Some(Msg.MoveDown)
+                event.KeyCode.Up => {
+                    if k.modifiers.alt {
+                        return Some(Msg.MoveItemUp)
+                    }
+                    return Some(Msg.MoveUp)
+                }
+                event.KeyCode.Down => {
+                    if k.modifiers.alt {
+                        return Some(Msg.MoveItemDown)
+                    }
+                    return Some(Msg.MoveDown)
+                }
                 event.KeyCode.Left => return Some(Msg.CollapseGroup)
                 event.KeyCode.Right => return Some(Msg.ExpandGroup)
                 event.KeyCode.Enter => {
@@ -381,6 +1395,45 @@ pub fn map_event(state: AppState, ev: event.Event) -> Msg? {
                     }
                     if ch == " " {
                         return Some(Msg.ToggleExpand)
+                    }
+                    if ch == "x" {
+                        return Some(Msg.ToggleCompleted)
+                    }
+                    if ch == "a" {
+                        return Some(Msg.OpenAdd)
+                    }
+                    if ch == "i" {
+                        return Some(Msg.OpenInsertBefore)
+                    }
+                    if ch == "o" {
+                        return Some(Msg.OpenInsertAfter)
+                    }
+                    if ch == "e" {
+                        return Some(Msg.OpenEdit)
+                    }
+                    if ch == "d" {
+                        return Some(Msg.OpenDelete)
+                    }
+                    if ch == "D" {
+                        return Some(Msg.OpenDeleteCompact)
+                    }
+                    if ch == "K" {
+                        return Some(Msg.MoveItemUp)
+                    }
+                    if ch == "J" {
+                        return Some(Msg.MoveItemDown)
+                    }
+                    if ch == "/" {
+                        return Some(Msg.OpenSearch)
+                    }
+                    if ch == "f" {
+                        return Some(Msg.OpenPrefixFilter)
+                    }
+                    if ch == "c" {
+                        return Some(Msg.ClearFilter)
+                    }
+                    if ch == "s" {
+                        return Some(Msg.SaveNow)
                     }
                     if ch == "?" or ch == "h" {
                         return Some(Msg.ToggleHelp)
@@ -535,4 +1588,459 @@ test "tree navigation collapses, expands, clamps selection, and toggles help mod
     let area = geometry.rect(0, 0, 100, 28)
     let mut buf = buffer.new_buffer(area)
     let _ = ui.render_node(buf, area, view(helped))
+}
+
+test "add, edit, and confirm delete persist to todo file and render modals" {
+    let tmp = path.join(fs.temp_dir(), "avocet_todo_tui_crud_test.json")
+    if fs.exists(tmp) {
+        let _ = fs.remove_file(tmp)
+    }
+    let mut s = init_state(tmp)
+    assert s.items.len == 0
+
+    // Open Add modal, fill Korean title and multiline markdown memo, submit
+    s = match update(s, Msg.OpenAdd) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormChar("새 작업")) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormNextField) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormChar("### 메모")) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormNewline) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormChar("- 항목 1")) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+
+    // Render Add modal offscreen
+    let area = geometry.rect(0, 0, 100, 28)
+    let mut buf = buffer.new_buffer(area)
+    let _ = ui.render_node(buf, area, view(s))
+
+    s = match update(s, Msg.SubmitForm) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items.len == 1
+    assert s.items[0].title == "새 작업"
+    assert s.items[0].memo == "### 메모\n- 항목 1"
+
+    // Select leaf node (index 3: 0, 0.1, 0.1.0, 0.1.0-0) and edit
+    s.list_state = ui.ListState { selected: Some(3) }
+    s = match update(s, Msg.OpenEdit) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormChar(" 수정")) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.SubmitForm) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items[0].title == "새 작업 수정"
+
+    // Verify persistence via reload
+    let reloaded = init_state(tmp)
+    assert reloaded.items.len == 1
+    assert reloaded.items[0].title == "새 작업 수정"
+    assert reloaded.items[0].memo == "### 메모\n- 항목 1"
+
+    // Open ConfirmDelete modal, render, and confirm
+    s = match update(s, Msg.OpenDelete) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    buffer.clear(buf)
+    let _ = ui.render_node(buf, area, view(s))
+    s = match update(s, Msg.ConfirmDelete) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items.len == 0
+    assert init_state(tmp).items.len == 0
+
+    let _ = fs.remove_file(tmp)
+}
+
+test "tui reorder, insert with shift, and delete compact shortcuts" {
+    let tmp = path.join(fs.temp_dir(), "avocet_todo_tui_reorder_test.json")
+    if fs.exists(tmp) {
+        let _ = fs.remove_file(tmp)
+    }
+    let initial_items = [
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "A" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "B" }
+    ]
+    let _ = storage.save_todos(tmp, initial_items)
+    let mut s = init_state(tmp)
+
+    // Key mappings
+    let k_up = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("K") })
+    assert match map_event(s, k_up) {
+        Some(Msg.MoveItemUp) => true
+        _ => false
+    }
+    let k_down = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("J") })
+    assert match map_event(s, k_down) {
+        Some(Msg.MoveItemDown) => true
+        _ => false
+    }
+    let k_ib = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("i") })
+    assert match map_event(s, k_ib) {
+        Some(Msg.OpenInsertBefore) => true
+        _ => false
+    }
+    let k_ia = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("o") })
+    assert match map_event(s, k_ia) {
+        Some(Msg.OpenInsertAfter) => true
+        _ => false
+    }
+    let k_dc = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("D") })
+    assert match map_event(s, k_dc) {
+        Some(Msg.OpenDeleteCompact) => true
+        _ => false
+    }
+
+    // Select 0.1.0-1 (B) and move up -> B becomes 0.1.0-0, cursor follows B
+    s = select_node_by_key(s, "0.1.0-1")
+    s = match update(s, Msg.MoveItemUp) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items[0].title == "B"
+    assert s.items[1].title == "A"
+    assert selected_item_index(s) == 0
+
+    // Insert before B (at 0.1.0-0) with shift -> NEW=0, B=1, A=2
+    s = match update(s, Msg.OpenInsertBefore) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormChar("NEW")) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.SubmitForm) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items.len == 3
+    assert s.items[0].title == "NEW"
+    assert model.format_id(s.items[1]) == "0.1.0-1"
+    assert s.items[1].title == "B"
+    assert model.format_id(s.items[2]) == "0.1.0-2"
+    assert s.items[2].title == "A"
+
+    // Delete B with compact -> NEW=0, A=1
+    s = select_node_by_key(s, "0.1.0-1")
+    s = match update(s, Msg.OpenDeleteCompact) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.ConfirmDelete) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items.len == 2
+    assert s.items[0].title == "NEW"
+    assert model.format_id(s.items[1]) == "0.1.0-1"
+    assert s.items[1].title == "A"
+
+    let _ = fs.remove_file(tmp)
+}
+
+test "tui search and prefix filter modal updates tree view and clears cleanly" {
+    let mut s = init_state(storage.default_path())
+    let total_nodes = visible_nodes(s).len
+    assert total_nodes > 5
+
+    // Key mappings
+    let k_search = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("/") })
+    assert match map_event(s, k_search) {
+        Some(Msg.OpenSearch) => true
+        _ => false
+    }
+    let k_prefix = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("f") })
+    assert match map_event(s, k_prefix) {
+        Some(Msg.OpenPrefixFilter) => true
+        _ => false
+    }
+    let k_clear = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("c") })
+    assert match map_event(s, k_clear) {
+        Some(Msg.ClearFilter) => true
+        _ => false
+    }
+
+    // Open prefix filter, type "0.1", verify narrowed tree and render modal
+    s = match update(s, Msg.OpenPrefixFilter) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormChar("0.1")) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    let narrowed_count = visible_nodes(s).len
+    assert narrowed_count > 0 and narrowed_count < total_nodes
+    assert filter_summary(s).contains("번호=0.1")
+
+    let area = geometry.rect(0, 0, 100, 28)
+    let mut buf = buffer.new_buffer(area)
+    let _ = ui.render_node(buf, area, view(s))
+
+    // Apply and close modal, then clear filter
+    s = match update(s, Msg.SubmitForm) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.ClearFilter) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert visible_nodes(s).len == total_nodes
+    assert filter_summary(s) == "필터: 없음"
+}
+
+test "load error skips auto-save overwrite and SaveNow persists explicitly" {
+    let tmp = path.join(fs.temp_dir(), "avocet_todo_corrupt_guard_test.json")
+    let corrupt_raw = "{{corrupt json"
+    let _ = fs.write_text(tmp, corrupt_raw)
+
+    let mut s = init_state(tmp)
+    assert s.load_error == true
+    assert s.status_message.starts_with("오류:")
+
+    // Adding an item in memory must NOT overwrite the corrupt file automatically
+    s = match update(s, Msg.OpenAdd) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormChar("복구 작업")) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.SubmitForm) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items.len == 1
+    assert s.status_message.starts_with("오류:")
+    match fs.read_text(tmp) {
+        Ok(after_raw) => {
+            assert after_raw == corrupt_raw
+        }
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+
+    // Explicit SaveNow (s) persists and clears load_error
+    let k_save = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("s") })
+    assert match map_event(s, k_save) {
+        Some(Msg.SaveNow) => true
+        _ => false
+    }
+    s = match update(s, Msg.SaveNow) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.load_error == false
+    assert s.status_message.starts_with("저장 완료:")
+    assert init_state(tmp).items.len == 1
+
+    let _ = fs.remove_file(tmp)
+}
+
+test "multiline memo editor splits lines, handles newline keys, and moves cursor vertically" {
+    let mut s = init_state(storage.default_path())
+    s = match update(s, Msg.OpenAdd) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    // Move focus to memo field (form_field == 2)
+    s = match update(s, Msg.FormNextField) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.form_field == 2
+
+    // Enter, Char("\n"), Char("\r"), and Ctrl+J all map to FormNewline in memo field
+    let ev_enter = event.Event.Key(event.KeyEvent { code: event.KeyCode.Enter })
+    assert match map_event(s, ev_enter) {
+        Some(Msg.FormNewline) => true
+        _ => false
+    }
+    let ev_lf = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("\n") })
+    assert match map_event(s, ev_lf) {
+        Some(Msg.FormNewline) => true
+        _ => false
+    }
+    let ev_cr = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("\r") })
+    assert match map_event(s, ev_cr) {
+        Some(Msg.FormNewline) => true
+        _ => false
+    }
+    let ev_ctrl_j = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("j"), modifiers: event.KeyModifiers { ctrl: true } })
+    assert match map_event(s, ev_ctrl_j) {
+        Some(Msg.FormNewline) => true
+        _ => false
+    }
+
+    // Type two lines and verify cursor row/col and Up/Down movement
+    s = match update(s, Msg.FormChar("line1")) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormNewline) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    s = match update(s, Msg.FormChar("ab")) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    let info2 = memo_lines_with_cursor(s.memo_input.value, s.memo_input.cursor)
+    assert info2.0.len == 2
+    assert info2.0[0] == "line1"
+    assert info2.0[1] == "ab"
+    assert info2.1 == 1
+    assert info2.2 == 2
+
+    s = match update(s, Msg.FormUp) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    let info_up = memo_lines_with_cursor(s.memo_input.value, s.memo_input.cursor)
+    assert info_up.1 == 0
+    assert info_up.2 == 2
+
+    s = match update(s, Msg.FormDown) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    let info_down = memo_lines_with_cursor(s.memo_input.value, s.memo_input.cursor)
+    assert info_down.1 == 1
+    assert info_down.2 == 2
+
+    // Offscreen render confirms line1 is on row 0 and ab| is on row 1
+    let area = geometry.rect(0, 0, 40, 6)
+    let mut buf = buffer.new_buffer(area)
+    let node = build_memo_editor_node(s.memo_input, 6, style.default_style(), style.dim(style.default_style()))
+    let _ = ui.render_node(buf, area, node)
+    assert buf.cells[0].symbol == "l"
+    assert buf.cells[40].symbol == "a"
 }
