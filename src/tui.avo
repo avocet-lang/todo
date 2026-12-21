@@ -1,0 +1,538 @@
+use terminal.error as error
+use terminal.event as event
+use terminal.geometry as geometry
+use terminal.style as style
+use terminal.tui.app as app
+use terminal.tui.buffer as buffer
+use terminal.tui.layout as layout
+use terminal.tui.widget as ui
+
+use model
+use storage
+use tree
+
+pub struct AppState {
+    pub file_path: str
+    pub items: [model.TodoItem]
+    pub collapsed_keys: [str] = []
+    pub keyword: str = ""
+    pub id_prefix: str = ""
+    pub list_state: ui.ListState = ui.ListState { selected: Some(0) }
+    pub show_help: bool = false
+    pub status_message: str = ""
+}
+
+pub enum Msg {
+    Noop
+    MoveUp
+    MoveDown
+    ToggleExpand
+    CollapseGroup
+    ExpandGroup
+    ToggleHelp
+    Quit
+}
+
+pub fn init_state(file_path: str) -> AppState {
+    match storage.load_todos(file_path) {
+        Ok(loaded) => {
+            let sel: i64? = if loaded.is_empty() {
+                none
+            } else {
+                Some(0)
+            }
+            return AppState {
+                file_path: file_path,
+                items: loaded,
+                list_state: ui.ListState { selected: sel },
+                status_message: "불러옴: {file_path} ({loaded.len}개)"
+            }
+        }
+        Err(msg) => {
+            return AppState {
+                file_path: file_path,
+                items: [],
+                list_state: ui.ListState { selected: none },
+                status_message: "오류: {msg}"
+            }
+        }
+    }
+}
+
+pub fn visible_nodes(state: AppState) -> [tree.TreeNode] {
+    return tree.filter_and_build_tree(state.items, state.keyword, state.id_prefix, state.collapsed_keys)
+}
+
+pub fn selected_node(state: AppState) -> tree.TreeNode? {
+    let nodes = visible_nodes(state)
+    let idx = match state.list_state.selected {
+        Some(i) => i
+        none => -1
+    }
+    if idx >= 0 and idx < nodes.len {
+        return Some(nodes[idx])
+    }
+    return none
+}
+
+pub fn selected_item_index(state: AppState) -> i64 {
+    let nodes = visible_nodes(state)
+    let node_idx = match state.list_state.selected {
+        Some(i) => i
+        none => -1
+    }
+    if node_idx < 0 or node_idx >= nodes.len {
+        return -1
+    }
+    let node = nodes[node_idx]
+    if node.is_group or node.item_index < 0 {
+        return -1
+    }
+    return node.item_index
+}
+
+fn completed_count(items: [model.TodoItem]) -> i64 {
+    let mut done = 0
+    for it in items {
+        if it.completed {
+            done += 1
+        }
+    }
+    return done
+}
+
+fn filter_summary(state: AppState) -> str {
+    let kw = state.keyword.trim()
+    let pf = state.id_prefix.trim()
+    if kw.is_empty() and pf.is_empty() {
+        return "필터: 없음"
+    }
+    let mut parts: [str] = []
+    if not pf.is_empty() {
+        parts.push("번호={pf}")
+    }
+    if not kw.is_empty() {
+        parts.push("검색=\"{kw}\"")
+    }
+    let joined = parts.join(", ")
+    return "필터: {joined}"
+}
+
+fn clamp_selection(state: AppState) -> AppState {
+    let mut s = state
+    let nodes = visible_nodes(s)
+    if nodes.is_empty() {
+        s.list_state = ui.ListState { selected: none }
+        return s
+    }
+    let idx = match s.list_state.selected {
+        Some(i) => i
+        none => 0
+    }
+    let clamped = if idx < 0 {
+        0
+    } else if idx >= nodes.len {
+        nodes.len - 1
+    } else {
+        idx
+    }
+    s.list_state = ui.ListState { selected: Some(clamped), scroll_offset: s.list_state.scroll_offset }
+    return s
+}
+
+pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
+    let mut s = state
+    match msg {
+        Msg.Noop => return app.Transition.Continue(s)
+        Msg.MoveUp => {
+            let nodes = visible_nodes(s)
+            s.list_state = ui.list_select_prev(s.list_state, nodes.len)
+            return app.Transition.Continue(s)
+        }
+        Msg.MoveDown => {
+            let nodes = visible_nodes(s)
+            s.list_state = ui.list_select_next(s.list_state, nodes.len)
+            return app.Transition.Continue(s)
+        }
+        Msg.ToggleExpand => {
+            let nodes = visible_nodes(s)
+            let idx = match s.list_state.selected {
+                Some(i) => i
+                none => -1
+            }
+            if idx >= 0 and idx < nodes.len and nodes[idx].is_group {
+                s.collapsed_keys = tree.toggle_group(s.collapsed_keys, nodes[idx].key)
+                s = clamp_selection(s)
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.CollapseGroup => {
+            let nodes = visible_nodes(s)
+            let idx = match s.list_state.selected {
+                Some(i) => i
+                none => -1
+            }
+            if idx >= 0 and idx < nodes.len {
+                let node = nodes[idx]
+                if node.is_group and node.expanded {
+                    s.collapsed_keys = tree.toggle_group(s.collapsed_keys, node.key)
+                    s = clamp_selection(s)
+                }
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.ExpandGroup => {
+            let nodes = visible_nodes(s)
+            let idx = match s.list_state.selected {
+                Some(i) => i
+                none => -1
+            }
+            if idx >= 0 and idx < nodes.len {
+                let node = nodes[idx]
+                if node.is_group and not node.expanded {
+                    s.collapsed_keys = tree.toggle_group(s.collapsed_keys, node.key)
+                    s = clamp_selection(s)
+                }
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.ToggleHelp => {
+            s.show_help = not s.show_help
+            return app.Transition.Continue(s)
+        }
+        Msg.Quit => return app.Transition.Exit(s)
+    }
+}
+
+pub fn view(state: AppState) -> ui.Node<Msg> {
+    let accent = style.bold(style.fg(style.default_style(), style.Color.Rgb(80, 220, 160)))
+    let border_st = style.fg(style.default_style(), style.Color.Rgb(90, 130, 180))
+    let dim_st = style.dim(style.default_style())
+    let hl_st = style.bold(style.bg(style.fg(style.default_style(), style.Color.Black), style.Color.Rgb(80, 220, 160)))
+    let nodes = visible_nodes(state)
+    let done = completed_count(state.items)
+    let ratio = if state.items.is_empty() {
+        0.0
+    } else {
+        f64(done) / f64(state.items.len)
+    }
+
+    let mut list_items: [ui.ListItem] = []
+    for n in nodes {
+        let st = if not n.is_group and n.completed {
+            dim_st
+        } else {
+            style.default_style()
+        }
+        list_items.push(ui.ListItem { text: tree.format_tree_line(n), style: st })
+    }
+
+    let header = ui.styled_text<Msg>(
+        "파일: {state.file_path} | 완료: {done}/{state.items.len} | {filter_summary(state)}",
+        accent
+    )
+    let progress = ui.gauge<Msg>(ui.Gauge {
+        ratio: ratio,
+        bar_style: style.fg(style.default_style(), style.Color.Rgb(80, 220, 160))
+    })
+
+    let tree_pane = ui.block_with(
+        ui.Block {
+            title: Some("Tree ({nodes.len})"),
+            border: ui.BorderStyle.Rounded,
+            border_style: accent
+        },
+        [ui.list<Msg>(list_items, state.list_state, hl_st)]
+    )
+
+    let filtered = tree.filter_items(state.items, state.keyword, state.id_prefix)
+    let sel_item_idx = selected_item_index(state)
+    let detail_content: ui.Node<Msg> = if sel_item_idx >= 0 and sel_item_idx < filtered.len {
+        let it = filtered[sel_item_idx]
+        let status_txt = if it.completed {
+            "완료"
+        } else {
+            "미완료"
+        }
+        let meta = "{model.format_id(it)} [{status_txt}]\n{it.title}\n\n{it.memo}"
+        ui.paragraph<Msg>(ui.Paragraph { text: meta, wrap: ui.WrapMode.Word })
+    } else {
+        match selected_node(state) {
+            Some(node) => {
+                let state_txt = if node.expanded {
+                    "펼쳐짐"
+                } else {
+                    "접힘"
+                }
+                ui.paragraph<Msg>(ui.Paragraph {
+                    text: "그룹: {node.key} ({state_txt})\n\nEnter 또는 Space로 접기/펼치기할 수 있습니다.",
+                    wrap: ui.WrapMode.Word
+                })
+            }
+            none => ui.paragraph<Msg>(ui.Paragraph {
+                text: "표시할 항목이 없습니다.",
+                wrap: ui.WrapMode.Word
+            })
+        }
+    }
+
+    let detail_pane = ui.block_with(
+        ui.Block {
+            title: Some("Detail Memo"),
+            border: ui.BorderStyle.Rounded,
+            border_style: border_st,
+            padding: geometry.padding_xy(1, 0)
+        },
+        [detail_content]
+    )
+
+    let body = ui.row_with(
+        layout.Layout {
+            constraints: [
+                layout.Constraint.Percentage(55),
+                layout.Constraint.Percentage(45)
+            ],
+            spacing: 1
+        },
+        [tree_pane, detail_pane]
+    )
+
+    let footer = ui.styled_text<Msg>(
+        "Up/Down: 이동 | Left/Right/Space/Enter: 접기·펼치기 | ?: 도움말 | q/Esc: 종료 | {state.status_message}",
+        dim_st
+    )
+
+    let main_screen = ui.block_with(
+        ui.Block {
+            title: Some("Avocet TODO"),
+            title_alignment: geometry.Alignment.Center,
+            border: ui.BorderStyle.Rounded,
+            border_style: accent,
+            padding: geometry.padding_xy(1, 0)
+        },
+        [
+            ui.column_with(
+                layout.Layout {
+                    constraints: [
+                        layout.Constraint.Fixed(1),
+                        layout.Constraint.Fixed(1),
+                        layout.Constraint.Fill(1),
+                        layout.Constraint.Fixed(1)
+                    ],
+                    spacing: 0
+                },
+                [header, progress, body, footer]
+            )
+        ]
+    )
+
+    if state.show_help {
+        let help_text = ui.paragraph<Msg>(ui.Paragraph {
+            text: "Avocet TODO 단축키\n\n- Up / Down: 트리 항목 이동\n- Enter / Space: 그룹 접기·펼치기 토글\n- Left / Right: 그룹 접기 / 펼치기\n- ? / h: 도움말 열기·닫기\n- q / Esc / Ctrl+C: 닫기 또는 종료",
+            wrap: ui.WrapMode.Word
+        })
+        return ui.modal(
+            ui.Modal {
+                title: Some("Help"),
+                width: layout.Constraint.Percentage(60),
+                height: layout.Constraint.Fixed(11),
+                backdrop_style: dim_st
+            },
+            ui.column([help_text, ui.button("Close", Msg.ToggleHelp, true, accent)])
+        )
+    }
+
+    return main_screen
+}
+
+pub fn map_event(state: AppState, ev: event.Event) -> Msg? {
+    if event.is_ctrl_c(ev) {
+        return Some(Msg.Quit)
+    }
+    match ev {
+        event.Event.Key(k) => {
+            let is_press = match k.kind {
+                event.KeyEventKind.Release => false
+                _ => true
+            }
+            if not is_press {
+                return none
+            }
+            match k.code {
+                event.KeyCode.Esc => {
+                    if state.show_help {
+                        return Some(Msg.ToggleHelp)
+                    }
+                    return Some(Msg.Quit)
+                }
+                event.KeyCode.Up => return Some(Msg.MoveUp)
+                event.KeyCode.Down => return Some(Msg.MoveDown)
+                event.KeyCode.Left => return Some(Msg.CollapseGroup)
+                event.KeyCode.Right => return Some(Msg.ExpandGroup)
+                event.KeyCode.Enter => {
+                    if state.show_help {
+                        return Some(Msg.ToggleHelp)
+                    }
+                    return Some(Msg.ToggleExpand)
+                }
+                event.KeyCode.Char(ch) => {
+                    if ch == "q" {
+                        return Some(Msg.Quit)
+                    }
+                    if ch == " " {
+                        return Some(Msg.ToggleExpand)
+                    }
+                    if ch == "?" or ch == "h" {
+                        return Some(Msg.ToggleHelp)
+                    }
+                    return none
+                }
+                _ => return none
+            }
+        }
+        _ => return none
+    }
+}
+
+pub fn run(file_path: str) -> Result<(), error.TerminalError> {
+    let mut sess = app.begin(app.AppConfig { tick_rate_ms: 33 })?
+    defer app.end(sess)
+
+    let mut state = init_state(file_path)
+    let mut running = true
+
+    while running {
+        let node_tree = view(state)
+        let _ = app.render_tree(sess, node_tree)?
+
+        match app.next_event(sess)? {
+            Some(ev) => {
+                let msg = match map_event(state, ev) {
+                    Some(m) => Some(m)
+                    none => app.dispatch_click(sess, node_tree, ev)
+                }
+                match msg {
+                    Some(m) => match update(state, m) {
+                        app.Transition.Continue(next) => {
+                            state = next
+                        }
+                        app.Transition.Exit(final_state) => {
+                            state = final_state
+                            running = false
+                        }
+                    }
+                    none => {}
+                }
+            }
+            none => {}
+        }
+    }
+
+    return Ok(())
+}
+
+test "MVU init_state, update, map_event quit, and offscreen render" {
+    let state = init_state(storage.default_path())
+    assert state.items.len > 0
+
+    // MoveDown advances selection
+    let after_down = match update(state, Msg.MoveDown) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(n) => {
+            assert false
+            return
+        }
+    }
+    assert match after_down.list_state.selected {
+        Some(i) => i == 1
+        none => false
+    }
+
+    // Quit transition exits cleanly
+    let exited = match update(after_down, Msg.Quit) {
+        app.Transition.Continue(_) => false
+        app.Transition.Exit(_) => true
+    }
+    assert exited
+
+    // Key events map to expected messages
+    let q_ev = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("q") })
+    assert match map_event(state, q_ev) {
+        Some(Msg.Quit) => true
+        _ => false
+    }
+    let esc_ev = event.Event.Key(event.KeyEvent { code: event.KeyCode.Esc })
+    assert match map_event(state, esc_ev) {
+        Some(Msg.Quit) => true
+        _ => false
+    }
+
+    // Offscreen render succeeds for group selection
+    let area = geometry.rect(0, 0, 100, 28)
+    let mut buf = buffer.new_buffer(area)
+    let _ = ui.render_node(buf, area, view(state))
+
+    // Move to first leaf item (0, 0.1, 0.1.0, 0.1.0-0 -> index 3) and render detail memo
+    let mut leaf_state = state
+    leaf_state.list_state = ui.ListState { selected: Some(3) }
+    let leaf_idx = selected_item_index(leaf_state)
+    assert leaf_idx == 0
+    assert model.format_id(leaf_state.items[leaf_idx]) == "0.1.0-0"
+    buffer.clear(buf)
+    let _ = ui.render_node(buf, area, view(leaf_state))
+}
+
+test "tree navigation collapses, expands, clamps selection, and toggles help modal" {
+    let initial = init_state(storage.default_path())
+    let full_count = visible_nodes(initial).len
+    assert full_count > 4
+
+    // Collapse root group "0" using Left key mapping
+    let left_ev = event.Event.Key(event.KeyEvent { code: event.KeyCode.Left })
+    assert match map_event(initial, left_ev) {
+        Some(Msg.CollapseGroup) => true
+        _ => false
+    }
+    let collapsed = match update(initial, Msg.CollapseGroup) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert visible_nodes(collapsed).len < full_count
+
+    // Expand root group "0" using Right key mapping
+    let right_ev = event.Event.Key(event.KeyEvent { code: event.KeyCode.Right })
+    assert match map_event(collapsed, right_ev) {
+        Some(Msg.ExpandGroup) => true
+        _ => false
+    }
+    let expanded = match update(collapsed, Msg.ExpandGroup) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert visible_nodes(expanded).len == full_count
+
+    // Open help modal and verify Esc closes modal instead of quitting
+    let helped = match update(expanded, Msg.ToggleHelp) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert helped.show_help == true
+    let esc_ev = event.Event.Key(event.KeyEvent { code: event.KeyCode.Esc })
+    assert match map_event(helped, esc_ev) {
+        Some(Msg.ToggleHelp) => true
+        _ => false
+    }
+
+    let area = geometry.rect(0, 0, 100, 28)
+    let mut buf = buffer.new_buffer(area)
+    let _ = ui.render_node(buf, area, view(helped))
+}

@@ -15,5 +15,5 @@ dependencies = []
 name = "todo"
 version = "0.1.0"
 source = "path:."
-checksum = "sha256:31ba74e7d9f02c44519b8f3a93babfaea470998ac2743602b273639c73fc9067"
+checksum = "sha256:db3b3be4b8a29f28e866076eae79ccca668a231e98d004b75f500d30014129d2"
 dependencies = ["terminal"]
