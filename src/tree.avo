@@ -1,0 +1,270 @@
+use model
+
+pub struct TreeNode {
+    pub key: str
+    pub label: str
+    pub depth: i64
+    pub is_group: bool
+    pub expanded: bool
+    pub completed: bool
+    pub item_index: i64
+}
+
+pub fn is_collapsed(collapsed_keys: [str], key: str) -> bool {
+    for k in collapsed_keys {
+        if k == key {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn toggle_group(collapsed_keys: [str], key: str) -> [str] {
+    if is_collapsed(collapsed_keys, key) {
+        let mut next: [str] = []
+        for k in collapsed_keys {
+            if k != key {
+                next.push(k)
+            }
+        }
+        return next
+    }
+    let mut next = collapsed_keys
+    next.push(key)
+    return next
+}
+
+pub fn build_tree(items: [model.TodoItem], collapsed_keys: [str]) -> [TreeNode] {
+    let sorted = model.sort_items(items)
+    let mut nodes: [TreeNode] = []
+    let mut prev_major = -1
+    let mut prev_minor = -1
+    let mut prev_patch = -1
+    let mut major_collapsed = false
+    let mut minor_collapsed = false
+    let mut patch_collapsed = false
+    let mut i = 0
+
+    while i < sorted.len {
+        let it = sorted[i]
+        let major_changed = it.major != prev_major
+        let minor_changed = major_changed or it.minor != prev_minor
+        let patch_changed = minor_changed or it.patch != prev_patch
+
+        if major_changed {
+            let m_key = "{it.major}"
+            major_collapsed = is_collapsed(collapsed_keys, m_key)
+            nodes.push(TreeNode {
+                key: m_key,
+                label: m_key,
+                depth: 0,
+                is_group: true,
+                expanded: not major_collapsed,
+                completed: false,
+                item_index: -1
+            })
+            prev_major = it.major
+            prev_minor = -1
+            prev_patch = -1
+        }
+
+        if not major_collapsed and minor_changed {
+            let mn_key = "{it.major}.{it.minor}"
+            minor_collapsed = is_collapsed(collapsed_keys, mn_key)
+            nodes.push(TreeNode {
+                key: mn_key,
+                label: mn_key,
+                depth: 1,
+                is_group: true,
+                expanded: not minor_collapsed,
+                completed: false,
+                item_index: -1
+            })
+            prev_minor = it.minor
+            prev_patch = -1
+        }
+
+        if not major_collapsed and not minor_collapsed and patch_changed {
+            let p_key = "{it.major}.{it.minor}.{it.patch}"
+            patch_collapsed = is_collapsed(collapsed_keys, p_key)
+            nodes.push(TreeNode {
+                key: p_key,
+                label: p_key,
+                depth: 2,
+                is_group: true,
+                expanded: not patch_collapsed,
+                completed: false,
+                item_index: -1
+            })
+            prev_patch = it.patch
+        }
+
+        if not major_collapsed and not minor_collapsed and not patch_collapsed {
+            let id_str = model.format_id(it)
+            nodes.push(TreeNode {
+                key: id_str,
+                label: "{id_str} {it.title}",
+                depth: 3,
+                is_group: false,
+                expanded: true,
+                completed: it.completed,
+                item_index: i
+            })
+        }
+
+        i += 1
+    }
+
+    return nodes
+}
+
+pub fn format_tree_line(node: TreeNode) -> str {
+    let indent = "  ".repeat(node.depth)
+    if node.is_group {
+        let marker = if node.expanded {
+            "v"
+        } else {
+            ">"
+        }
+        return "{indent}{marker} {node.label}"
+    }
+    let check = if node.completed {
+        "[x]"
+    } else {
+        "[ ]"
+    }
+    return "{indent}{check} {node.label}"
+}
+
+pub fn id_matches_prefix(item: model.TodoItem, prefix: str) -> bool {
+    let p = prefix.trim()
+    if p.is_empty() {
+        return true
+    }
+    let id_str = model.format_id(item)
+    if id_str == p {
+        return true
+    }
+    if id_str.starts_with("{p}.") or id_str.starts_with("{p}-") {
+        return true
+    }
+    return false
+}
+
+pub fn filter_items(items: [model.TodoItem], keyword: str, id_prefix: str) -> [model.TodoItem] {
+    let kw = keyword.trim().to_lower()
+    let pf = id_prefix.trim()
+    let mut matched: [model.TodoItem] = []
+    for it in model.sort_items(items) {
+        let prefix_ok = id_matches_prefix(it, pf)
+        let keyword_ok = if kw.is_empty() {
+            true
+        } else {
+            it.title.to_lower().contains(kw) or it.memo.to_lower().contains(kw)
+        }
+        if prefix_ok and keyword_ok {
+            matched.push(it)
+        }
+    }
+    return matched
+}
+
+pub fn filter_and_build_tree(items: [model.TodoItem], keyword: str, id_prefix: str, collapsed_keys: [str]) -> [TreeNode] {
+    let filtered = filter_items(items, keyword, id_prefix)
+    return build_tree(filtered, collapsed_keys)
+}
+
+test "build_tree creates hierarchical nodes in sorted order" {
+    let items = [
+        model.TodoItem { major: 1, minor: 0, patch: 0, work: 0, title: "release" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "model", completed: true },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "setup", completed: true },
+        model.TodoItem { major: 0, minor: 2, patch: 0, work: 0, title: "storage" }
+    ]
+    let nodes = build_tree(items, [])
+    // 0, 0.1, 0.1.0, 0.1.0-0, 0.1.0-1, 0.2, 0.2.0, 0.2.0-0, 1, 1.0, 1.0.0, 1.0.0-0
+    assert nodes.len == 12
+    assert nodes[0].key == "0"
+    assert nodes[0].depth == 0
+    assert nodes[0].is_group == true
+    assert nodes[1].key == "0.1"
+    assert nodes[1].depth == 1
+    assert nodes[2].key == "0.1.0"
+    assert nodes[2].depth == 2
+    assert nodes[3].key == "0.1.0-0"
+    assert nodes[3].depth == 3
+    assert nodes[3].is_group == false
+    assert nodes[3].completed == true
+    assert nodes[3].item_index == 0
+    assert nodes[4].key == "0.1.0-1"
+    assert nodes[5].key == "0.2"
+    assert nodes[8].key == "1"
+    assert nodes[11].key == "1.0.0-0"
+    assert format_tree_line(nodes[0]) == "v 0"
+    assert format_tree_line(nodes[3]) == "      [x] 0.1.0-0 setup"
+}
+
+test "build_tree respects collapsed groups and toggle_group" {
+    let items = [
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "a" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "b" },
+        model.TodoItem { major: 1, minor: 0, patch: 0, work: 0, title: "c" }
+    ]
+    let mut collapsed: [str] = []
+    collapsed = toggle_group(collapsed, "0")
+    let nodes = build_tree(items, collapsed)
+    // 0 (collapsed), 1, 1.0, 1.0.0, 1.0.0-0
+    assert nodes.len == 5
+    assert nodes[0].key == "0"
+    assert nodes[0].expanded == false
+    assert format_tree_line(nodes[0]) == "> 0"
+    assert nodes[1].key == "1"
+
+    collapsed = toggle_group(collapsed, "0")
+    let expanded_nodes = build_tree(items, collapsed)
+    assert expanded_nodes.len == 9
+}
+
+test "build_tree handles empty list" {
+    let nodes = build_tree([], [])
+    assert nodes.len == 0
+}
+
+test "filter_items supports keyword search and id prefix boundary matching" {
+    let items = [
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "Setup Env", memo: "check avocet test" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "Define TodoItem", memo: "schema fields" },
+        model.TodoItem { major: 0, minor: 10, patch: 0, work: 0, title: "Later Feature", memo: "memo with env word" },
+        model.TodoItem { major: 1, minor: 0, patch: 0, work: 0, title: "Release", memo: "final docs" }
+    ]
+    // Empty filters return all items sorted
+    assert filter_items(items, "", "").len == 4
+
+    // Case-insensitive keyword matches both title and memo
+    let env_hits = filter_items(items, "ENV", "")
+    assert env_hits.len == 2
+    assert model.format_id(env_hits[0]) == "0.1.0-0"
+    assert model.format_id(env_hits[1]) == "0.10.0-0"
+
+    // No matches
+    assert filter_items(items, "nonexistent", "").len == 0
+
+    // Prefix "0.1" matches "0.1.0-*" but NOT "0.10.0-0"
+    let p_hits = filter_items(items, "", "0.1")
+    assert p_hits.len == 2
+    assert model.format_id(p_hits[0]) == "0.1.0-0"
+    assert model.format_id(p_hits[1]) == "0.1.0-1"
+
+    // Exact id prefix
+    let exact = filter_items(items, "", "0.1.0-1")
+    assert exact.len == 1
+    assert exact[0].title == "Define TodoItem"
+
+    // Combined filter keeps tree ancestor path (0 -> 0.1 -> 0.1.0 -> 0.1.0-0)
+    let tree_nodes = filter_and_build_tree(items, "avocet", "0.1", [])
+    assert tree_nodes.len == 4
+    assert tree_nodes[0].key == "0"
+    assert tree_nodes[1].key == "0.1"
+    assert tree_nodes[2].key == "0.1.0"
+    assert tree_nodes[3].key == "0.1.0-0"
+}

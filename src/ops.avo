@@ -1,0 +1,356 @@
+use model
+
+pub fn find_index(items: [model.TodoItem], major: i64, minor: i64, patch: i64, work: i64) -> i64? {
+    let mut i = 0
+    while i < items.len {
+        let it = items[i]
+        if it.major == major and it.minor == minor and it.patch == patch and it.work == work {
+            return Some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+pub fn add_item(items: [model.TodoItem], item: model.TodoItem) -> Result<[model.TodoItem], str> {
+    model.validate_item(item)?
+    match find_index(items, item.major, item.minor, item.patch, item.work) {
+        Some(_) => return Err("이미 존재하는 관리번호입니다: {model.format_id(item)}")
+        none => {}
+    }
+    let mut next = items
+    next.push(item)
+    return Ok(model.sort_items(next))
+}
+
+pub fn edit_item(items: [model.TodoItem], major: i64, minor: i64, patch: i64, work: i64, title: str, memo: str) -> Result<[model.TodoItem], str> {
+    let idx = match find_index(items, major, minor, patch, work) {
+        Some(i) => i
+        none => return Err("존재하지 않는 관리번호입니다: {major}.{minor}.{patch}-{work}")
+    }
+    let mut next = items
+    let cur = next[idx]
+    next[idx] = model.TodoItem {
+        major: cur.major,
+        minor: cur.minor,
+        patch: cur.patch,
+        work: cur.work,
+        title: title,
+        memo: memo,
+        completed: cur.completed
+    }
+    return Ok(next)
+}
+
+pub fn toggle_completed(items: [model.TodoItem], major: i64, minor: i64, patch: i64, work: i64) -> Result<[model.TodoItem], str> {
+    let idx = match find_index(items, major, minor, patch, work) {
+        Some(i) => i
+        none => return Err("존재하지 않는 관리번호입니다: {major}.{minor}.{patch}-{work}")
+    }
+    let mut next = items
+    let cur = next[idx]
+    next[idx] = model.TodoItem {
+        major: cur.major,
+        minor: cur.minor,
+        patch: cur.patch,
+        work: cur.work,
+        title: cur.title,
+        memo: cur.memo,
+        completed: not cur.completed
+    }
+    return Ok(next)
+}
+
+pub fn delete_item(items: [model.TodoItem], major: i64, minor: i64, patch: i64, work: i64) -> Result<[model.TodoItem], str> {
+    let idx = match find_index(items, major, minor, patch, work) {
+        Some(i) => i
+        none => return Err("존재하지 않는 관리번호입니다: {major}.{minor}.{patch}-{work}")
+    }
+    let mut next: [model.TodoItem] = []
+    let mut i = 0
+    while i < items.len {
+        if i != idx {
+            next.push(items[i])
+        }
+        i += 1
+    }
+    return Ok(next)
+}
+
+fn with_id(item: model.TodoItem, major: i64, minor: i64, patch: i64, work: i64) -> model.TodoItem {
+    return model.TodoItem {
+        major: major,
+        minor: minor,
+        patch: patch,
+        work: work,
+        title: item.title,
+        memo: item.memo,
+        completed: item.completed
+    }
+}
+
+fn swap_ids_at(sorted: [model.TodoItem], i: i64, j: i64) -> [model.TodoItem] {
+    let mut next = sorted
+    let a = next[i]
+    let b = next[j]
+    next[i] = with_id(a, b.major, b.minor, b.patch, b.work)
+    next[j] = with_id(b, a.major, a.minor, a.patch, a.work)
+    return model.sort_items(next)
+}
+
+pub fn move_up(items: [model.TodoItem], major: i64, minor: i64, patch: i64, work: i64) -> Result<[model.TodoItem], str> {
+    let sorted = model.sort_items(items)
+    let idx = match find_index(sorted, major, minor, patch, work) {
+        Some(i) => i
+        none => return Err("존재하지 않는 관리번호입니다: {major}.{minor}.{patch}-{work}")
+    }
+    if idx == 0 {
+        return Ok(sorted)
+    }
+    return Ok(swap_ids_at(sorted, idx - 1, idx))
+}
+
+pub fn move_down(items: [model.TodoItem], major: i64, minor: i64, patch: i64, work: i64) -> Result<[model.TodoItem], str> {
+    let sorted = model.sort_items(items)
+    let idx = match find_index(sorted, major, minor, patch, work) {
+        Some(i) => i
+        none => return Err("존재하지 않는 관리번호입니다: {major}.{minor}.{patch}-{work}")
+    }
+    if idx >= sorted.len - 1 {
+        return Ok(sorted)
+    }
+    return Ok(swap_ids_at(sorted, idx, idx + 1))
+}
+
+pub fn insert_with_shift(items: [model.TodoItem], item: model.TodoItem) -> Result<[model.TodoItem], str> {
+    model.validate_item(item)?
+    let mut next: [model.TodoItem] = []
+    for cur in items {
+        if cur.major == item.major and cur.minor == item.minor and cur.patch == item.patch and cur.work >= item.work {
+            next.push(with_id(cur, cur.major, cur.minor, cur.patch, cur.work + 1))
+        } else {
+            next.push(cur)
+        }
+    }
+    next.push(item)
+    return Ok(model.sort_items(next))
+}
+
+pub fn delete_and_compact(items: [model.TodoItem], major: i64, minor: i64, patch: i64, work: i64) -> Result<[model.TodoItem], str> {
+    let removed = delete_item(items, major, minor, patch, work)?
+    let mut next: [model.TodoItem] = []
+    for cur in removed {
+        if cur.major == major and cur.minor == minor and cur.patch == patch and cur.work > work {
+            next.push(with_id(cur, cur.major, cur.minor, cur.patch, cur.work - 1))
+        } else {
+            next.push(cur)
+        }
+    }
+    return Ok(model.sort_items(next))
+}
+
+test "add_item inserts sorted and rejects duplicate or negative ids" {
+    let a = model.TodoItem { major: 0, minor: 2, patch: 0, work: 0, title: "second" }
+    let b = model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "first" }
+    let mut list: [model.TodoItem] = []
+
+    list = match add_item(list, a) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    list = match add_item(list, b) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert list.len == 2
+    assert model.format_id(list[0]) == "0.1.0-0"
+    assert model.format_id(list[1]) == "0.2.0-0"
+
+    assert match add_item(list, b) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let bad = model.TodoItem { major: -1, minor: 0, patch: 0, work: 0, title: "bad" }
+    assert match add_item(list, bad) {
+        Ok(_) => false
+        Err(_) => true
+    }
+}
+
+test "edit_item and toggle_completed update target item and reject missing id" {
+    let list = [
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "초기", memo: "old", completed: false }
+    ]
+    let edited = match edit_item(list, 0, 1, 0, 0, "수정됨", "### 새 메모\n- 내용") {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert edited[0].title == "수정됨"
+    assert edited[0].memo == "### 새 메모\n- 내용"
+    assert edited[0].completed == false
+
+    let toggled = match toggle_completed(edited, 0, 1, 0, 0) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert toggled[0].completed == true
+
+    assert match edit_item(list, 9, 9, 9, 9, "x", "y") {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert match toggle_completed(list, 9, 9, 9, 9) {
+        Ok(_) => false
+        Err(_) => true
+    }
+}
+
+test "delete_item removes target item and rejects missing id" {
+    let list = [
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "one" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "two" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 2, title: "three" }
+    ]
+    let next = match delete_item(list, 0, 1, 0, 1) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert next.len == 2
+    assert model.format_id(next[0]) == "0.1.0-0"
+    assert model.format_id(next[1]) == "0.1.0-2"
+
+    assert match delete_item(list, 0, 1, 0, 99) {
+        Ok(_) => false
+        Err(_) => true
+    }
+}
+
+test "move_up and move_down swap ids and respect boundaries" {
+    let list = [
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "first" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "second" },
+        model.TodoItem { major: 0, minor: 2, patch: 0, work: 0, title: "third" }
+    ]
+    let top_no_op = match move_up(list, 0, 1, 0, 0) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert top_no_op[0].title == "first"
+
+    let moved_up = match move_up(list, 0, 1, 0, 1) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert model.format_id(moved_up[0]) == "0.1.0-0"
+    assert moved_up[0].title == "second"
+    assert model.format_id(moved_up[1]) == "0.1.0-1"
+    assert moved_up[1].title == "first"
+
+    let moved_down = match move_down(list, 0, 1, 0, 1) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert model.format_id(moved_down[1]) == "0.1.0-1"
+    assert moved_down[1].title == "third"
+    assert model.format_id(moved_down[2]) == "0.2.0-0"
+    assert moved_down[2].title == "second"
+
+    let bottom_no_op = match move_down(list, 0, 2, 0, 0) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert bottom_no_op[2].title == "third"
+}
+
+test "insert_with_shift shifts only same group items at or after target work" {
+    let list = [
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "a" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "b" },
+        model.TodoItem { major: 0, minor: 2, patch: 0, work: 0, title: "other" }
+    ]
+    let mid = model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "mid" }
+    let inserted = match insert_with_shift(list, mid) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert inserted.len == 4
+    assert model.format_id(inserted[0]) == "0.1.0-0"
+    assert inserted[0].title == "a"
+    assert model.format_id(inserted[1]) == "0.1.0-1"
+    assert inserted[1].title == "mid"
+    assert model.format_id(inserted[2]) == "0.1.0-2"
+    assert inserted[2].title == "b"
+    assert model.format_id(inserted[3]) == "0.2.0-0"
+    assert inserted[3].title == "other"
+
+    let head = model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "head" }
+    let inserted_head = match insert_with_shift(inserted, head) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert model.format_id(inserted_head[0]) == "0.1.0-0"
+    assert inserted_head[0].title == "head"
+    assert model.format_id(inserted_head[3]) == "0.1.0-3"
+    assert inserted_head[3].title == "b"
+}
+
+test "delete_and_compact compacts only same group and preserves siblings" {
+    let list = [
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "a" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "b" },
+        model.TodoItem { major: 0, minor: 1, patch: 0, work: 2, title: "c" },
+        model.TodoItem { major: 0, minor: 2, patch: 0, work: 0, title: "other" }
+    ]
+    let next = match delete_and_compact(list, 0, 1, 0, 0) {
+        Ok(n) => n
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert next.len == 3
+    assert model.format_id(next[0]) == "0.1.0-0"
+    assert next[0].title == "b"
+    assert model.format_id(next[1]) == "0.1.0-1"
+    assert next[1].title == "c"
+    assert model.format_id(next[2]) == "0.2.0-0"
+    assert next[2].title == "other"
+
+    assert match delete_and_compact(list, 9, 9, 9, 9) {
+        Ok(_) => false
+        Err(_) => true
+    }
+}
