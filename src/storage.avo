@@ -1,0 +1,294 @@
+use std.fs
+use std.json
+use std.path
+use model
+
+pub fn default_path() -> str {
+    return "todo.json"
+}
+
+pub fn encode_todos(items: [model.TodoItem]) -> str {
+    if items.is_empty() {
+        return "[]"
+    }
+    let mut parts: [str] = []
+    for item in items {
+        parts.push(json.encode(item))
+    }
+    let body = parts.join(",\n  ")
+    return "[\n  {body}\n]"
+}
+
+// Note: Avocet 0.1.3 std.json does not derive Serialize/Deserialize for [TodoItem]
+// directly, so we split the top-level JSON array while respecting strings/escapes/nesting
+// and delegate each object's encoding/decoding to std.json.
+fn split_json_array(text: str) -> Result<[str], str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return Err("JSON 파싱 오류: 빈 입력입니다")
+    }
+    let cs = trimmed.chars()
+    if cs[0] != "[" or cs[cs.len - 1] != "]" {
+        return Err("JSON 파싱 오류: 최상위 값은 배열 '[' ... ']' 이어야 합니다")
+    }
+    let mut elements: [str] = []
+    let mut current = ""
+    let mut depth = 0
+    let mut in_string = false
+    let mut escaped = false
+    let mut i = 1
+    let end = cs.len - 1
+
+    while i < end {
+        let ch = cs[i]
+        if in_string {
+            current = current + ch
+            if escaped {
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                in_string = false
+            }
+        } else {
+            if ch == "\"" {
+                in_string = true
+                current = current + ch
+            } else if ch == "{{" or ch == "[" {
+                depth += 1
+                current = current + ch
+            } else if ch == "}}" or ch == "]" {
+                depth -= 1
+                if depth < 0 {
+                    return Err("JSON 파싱 오류: 괄호 짝이 맞지 않습니다")
+                }
+                current = current + ch
+            } else if ch == "," and depth == 0 {
+                let elem = current.trim()
+                if elem.is_empty() {
+                    return Err("JSON 파싱 오류: 배열 요소가 비어 있습니다")
+                }
+                elements.push(elem)
+                current = ""
+            } else {
+                current = current + ch
+            }
+        }
+        i += 1
+    }
+
+    if in_string {
+        return Err("JSON 파싱 오류: 닫히지 않은 문자열이 있습니다")
+    }
+    if depth != 0 {
+        return Err("JSON 파싱 오류: 닫히지 않은 괄호가 있습니다")
+    }
+
+    let tail = current.trim()
+    if not tail.is_empty() {
+        elements.push(tail)
+    } else if elements.len > 0 {
+        return Err("JSON 파싱 오류: 배열 끝에 불필요한 쉼표가 있습니다")
+    }
+
+    return Ok(elements)
+}
+
+pub fn decode_todos(text: str) -> Result<[model.TodoItem], str> {
+    let elements = split_json_array(text)?
+    let mut items: [model.TodoItem] = []
+    let mut i = 0
+    while i < elements.len {
+        let item = match json.decode<model.TodoItem>(elements[i]) {
+            Ok(decoded) => decoded
+            Err(e) => return Err("항목 {i + 1} JSON 파싱 오류 ({e.line}:{e.column}): {e.msg}")
+        }
+        match model.validate_item(item) {
+            Ok(_) => {}
+            Err(msg) => return Err("항목 {i + 1} 오류: {msg}")
+        }
+        items.push(item)
+        i += 1
+    }
+    return Ok(items)
+}
+
+pub fn load_todos(file_path: str) -> Result<[model.TodoItem], str> {
+    if not fs.exists(file_path) {
+        return Ok([])
+    }
+    let raw = match fs.read_text(file_path) {
+        Ok(content) => content
+        Err(err) => return Err("파일 읽기 오류 ({file_path}): {err}")
+    }
+    let items = decode_todos(raw)?
+    return Ok(model.sort_items(items))
+}
+
+pub fn save_todos(file_path: str, items: [model.TodoItem]) -> Result<(), str> {
+    let sorted = model.sort_items(items)
+    let encoded = encode_todos(sorted)
+    match fs.write_text(file_path, encoded) {
+        Ok(_) => return Ok(())
+        Err(err) => return Err("파일 쓰기 오류 ({file_path}): {err}")
+    }
+}
+
+test "encode_todos and decode_todos round-trip with markdown memo" {
+    let original = [
+        model.TodoItem {
+            major: 0,
+            minor: 1,
+            patch: 0,
+            work: 0,
+            title: "기준선 확인",
+            memo: "### 작업 내용\n- `avocet test` 실행\n- \"따옴표\", 대괄호 [], 중괄호 {{}} 보존",
+            completed: true
+        },
+        model.TodoItem {
+            major: 0,
+            minor: 2,
+            patch: 0,
+            work: 0,
+            title: "JSON 계층",
+            memo: "### 완료 기준\n- 왕복 테스트 통과\n- **마크다운** 유지",
+            completed: false
+        }
+    ]
+    let encoded = encode_todos(original)
+    match decode_todos(encoded) {
+        Ok(decoded) => {
+            assert decoded.len == 2
+            assert model.format_id(decoded[0]) == "0.1.0-0"
+            assert decoded[0].title == "기준선 확인"
+            assert decoded[0].memo == "### 작업 내용\n- `avocet test` 실행\n- \"따옴표\", 대괄호 [], 중괄호 {{}} 보존"
+            assert decoded[0].completed == true
+            assert model.format_id(decoded[1]) == "0.2.0-0"
+            assert decoded[1].memo == "### 완료 기준\n- 왕복 테스트 통과\n- **마크다운** 유지"
+            assert decoded[1].completed == false
+        }
+        Err(_) => {
+            assert false
+        }
+    }
+}
+
+test "decode_todos handles empty array" {
+    match decode_todos("[]") {
+        Ok(items) => {
+            assert items.len == 0
+        }
+        Err(_) => {
+            assert false
+        }
+    }
+    match decode_todos("  [ \n ]  ") {
+        Ok(items) => {
+            assert items.len == 0
+        }
+        Err(_) => {
+            assert false
+        }
+    }
+}
+
+test "decode_todos rejects malformed json, missing fields, and negative ids" {
+    assert match decode_todos("{{not valid json") {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert match decode_todos("not-an-array") {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let trailing_comma = "[{{\"major\":0,\"minor\":1,\"patch\":0,\"work\":0,\"title\":\"a\",\"memo\":\"b\",\"completed\":false}},]"
+    assert match decode_todos(trailing_comma) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let missing_completed = "[{{\"major\":0,\"minor\":1,\"patch\":0,\"work\":0,\"title\":\"a\",\"memo\":\"b\"}}]"
+    assert match decode_todos(missing_completed) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let negative_id = "[{{\"major\":-1,\"minor\":0,\"patch\":0,\"work\":0,\"title\":\"a\",\"memo\":\"b\",\"completed\":false}}]"
+    assert match decode_todos(negative_id) {
+        Ok(_) => false
+        Err(_) => true
+    }
+}
+
+test "load_todos returns empty list when file does not exist" {
+    let missing = path.join(fs.temp_dir(), "avocet_todo_nonexistent_test_file.json")
+    if fs.exists(missing) {
+        let _ = fs.remove_file(missing)
+    }
+    match load_todos(missing) {
+        Ok(items) => {
+            assert items.len == 0
+        }
+        Err(_) => {
+            assert false
+        }
+    }
+}
+
+test "save_todos and load_todos persist sorted items" {
+    let tmp = path.join(fs.temp_dir(), "avocet_todo_storage_roundtrip_test.json")
+    if fs.exists(tmp) {
+        let _ = fs.remove_file(tmp)
+    }
+    let unsorted = [
+        model.TodoItem {
+            major: 1,
+            minor: 0,
+            patch: 0,
+            work: 0,
+            title: "안정화",
+            memo: "### 점검\n- 테스트 실행",
+            completed: false
+        },
+        model.TodoItem {
+            major: 0,
+            minor: 2,
+            patch: 0,
+            work: 1,
+            title: "파일 로드/저장",
+            memo: "### 내용\n- `std.fs` 사용",
+            completed: true
+        }
+    ]
+    match save_todos(tmp, unsorted) {
+        Ok(_) => {}
+        Err(_) => {
+            assert false
+        }
+    }
+    match load_todos(tmp) {
+        Ok(loaded) => {
+            assert loaded.len == 2
+            assert model.format_id(loaded[0]) == "0.2.0-1"
+            assert loaded[0].title == "파일 로드/저장"
+            assert loaded[0].completed == true
+            assert model.format_id(loaded[1]) == "1.0.0-0"
+            assert loaded[1].memo == "### 점검\n- 테스트 실행"
+            assert loaded[1].completed == false
+        }
+        Err(_) => {
+            assert false
+        }
+    }
+    let _ = fs.remove_file(tmp)
+}
+
+test "load_todos reads repository todo.json" {
+    match load_todos(default_path()) {
+        Ok(items) => {
+            assert items.len > 0
+            assert model.format_id(items[0]) == "0.1.0-0"
+        }
+        Err(_) => {
+            assert false
+        }
+    }
+}
