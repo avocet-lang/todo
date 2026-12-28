@@ -17,9 +17,12 @@ use tree
 
 pub enum Mode {
     Browse
+    Menu
     Add
     Edit
     ConfirmDelete
+    ConfirmQuit
+    ConfirmReload
     Filter
 }
 
@@ -30,6 +33,15 @@ pub struct AppState {
     pub keyword: str = ""
     pub id_prefix: str = ""
     pub list_state: ui.ListState = ui.ListState { selected: Some(0) }
+    pub menu_index: i64 = 0
+    pub dialog_index: i64 = 0
+    pub menu_width: i64 = 0
+    pub tree_height: i64 = 0
+    pub split_permille: i64 = 550
+    pub splitter_dragging: bool = false
+    pub detail_focused: bool = false
+    pub detail_width: i64 = 0
+    pub detail_height: i64 = 0
     pub detail_scroll: i64 = 0
     pub show_help: bool = false
     pub mode: Mode = Mode.Browse
@@ -38,10 +50,10 @@ pub struct AppState {
     pub delete_compact: bool = false
     pub id_input: ui.TextInputState = ui.TextInputState { placeholder: "예: 0.5.0-0" }
     pub title_input: ui.TextInputState = ui.TextInputState { placeholder: "한 줄 제목 입력..." }
-    pub memo_area: ui.TextAreaState = ui.TextAreaState { placeholder: "마크다운 메모 (Enter: 줄바꿈, Ctrl+S: 저장)", show_line_numbers: true, wrap: ui.WrapMode.Word }
+    pub memo_area: ui.TextAreaState = ui.TextAreaState { placeholder: "마크다운 메모 (Enter: 줄바꿈, Ctrl+S: 적용)", show_line_numbers: true, wrap: ui.WrapMode.Word }
     pub keyword_input: ui.TextInputState = ui.TextInputState { placeholder: "제목/메모 키워드..." }
     pub prefix_input: ui.TextInputState = ui.TextInputState { placeholder: "예: 0.5 또는 0.1.0" }
-    pub load_error: bool = false
+    pub dirty: bool = false
     pub status_message: str = ""
 }
 
@@ -66,6 +78,19 @@ pub enum Msg {
     OpenPrefixFilter
     ClearFilter
     SaveNow
+    Reload
+    DiscardAndReload
+    SaveAndQuit
+    DiscardAndQuit
+    DialogPrev
+    DialogNext
+    SwitchPane
+    ScrollDetail(i64)
+    OpenMenu
+    CloseMenu
+    MenuPrev
+    MenuNext
+    MenuActivate
     ConfirmDelete
     CancelMode
     FormNextField
@@ -74,6 +99,88 @@ pub enum Msg {
     FormNewline
     SubmitForm
     Quit
+}
+
+struct MenuItem {
+    label: str
+    msg: Msg
+}
+
+fn menu_items() -> [MenuItem] {
+    return [
+        MenuItem { label: "a:추가", msg: Msg.OpenAdd },
+        MenuItem { label: "i:앞삽입", msg: Msg.OpenInsertBefore },
+        MenuItem { label: "o:뒤삽입", msg: Msg.OpenInsertAfter },
+        MenuItem { label: "e:편집", msg: Msg.OpenEdit },
+        MenuItem { label: "d:삭제", msg: Msg.OpenDelete },
+        MenuItem { label: "D:당겨삭제", msg: Msg.OpenDeleteCompact },
+        MenuItem { label: "K:위로", msg: Msg.MoveItemUp },
+        MenuItem { label: "J:아래로", msg: Msg.MoveItemDown },
+        MenuItem { label: "/:검색", msg: Msg.OpenSearch },
+        MenuItem { label: "f:필터", msg: Msg.OpenPrefixFilter },
+        MenuItem { label: "s:저장", msg: Msg.SaveNow },
+        MenuItem { label: "r:갱신", msg: Msg.Reload },
+        MenuItem { label: "?:도움말", msg: Msg.ToggleHelp },
+        MenuItem { label: "q:종료", msg: Msg.Quit }
+    ]
+}
+
+// Buttons of a confirmation dialog, empty in other modes. `y` runs the first and `n` the second.
+fn dialog_buttons(mode: Mode) -> [MenuItem] {
+    return match mode {
+        Mode.ConfirmDelete => [
+            MenuItem { label: "Delete (y)", msg: Msg.ConfirmDelete },
+            MenuItem { label: "Cancel (n/Esc)", msg: Msg.CancelMode }
+        ]
+        Mode.ConfirmQuit => [
+            MenuItem { label: "Save (y)", msg: Msg.SaveAndQuit },
+            MenuItem { label: "Don't Save (n)", msg: Msg.DiscardAndQuit },
+            MenuItem { label: "Cancel (Esc)", msg: Msg.CancelMode }
+        ]
+        Mode.ConfirmReload => [
+            MenuItem { label: "Discard & Reload (y)", msg: Msg.DiscardAndReload },
+            MenuItem { label: "Cancel (n/Esc)", msg: Msg.CancelMode }
+        ]
+        _ => []
+    }
+}
+
+fn is_menu_active(state: AppState) -> bool {
+    return match state.mode {
+        Mode.Menu => true
+        _ => false
+    }
+}
+
+// First item to draw so that the selected one fits on a narrow terminal.
+fn menu_start(state: AppState, items: [MenuItem]) -> i64 {
+    if not is_menu_active(state) or state.menu_width <= 0 {
+        return 0
+    }
+    let mut start = state.menu_index
+    let mut used = buffer.display_width(items[start].label)
+    while start > 0 and used + 1 + buffer.display_width(items[start - 1].label) <= state.menu_width {
+        start -= 1
+        used += 1 + buffer.display_width(items[start].label)
+    }
+    return start
+}
+
+fn menu_hit_index(hits: [ui.HitRegion], pos: geometry.Position) -> i64? {
+    let count = menu_items().len
+    let mut i = 0
+    while i < count {
+        match find_hit_area(hits, "menu-{i}") {
+            Some(a) => {
+                if geometry.rect_contains(a, pos) {
+                    return Some(i)
+                }
+            }
+            none => {}
+        }
+        i += 1
+    }
+    return none
 }
 
 pub fn init_state(file_path: str) -> AppState {
@@ -96,7 +203,6 @@ pub fn init_state(file_path: str) -> AppState {
                 file_path: file_path,
                 items: [],
                 list_state: ui.ListState { selected: none },
-                load_error: true,
                 status_message: "오류: {msg}"
             }
         }
@@ -296,22 +402,68 @@ fn apply_focus_order(state: AppState, order: ui.FocusOrder) -> AppState {
     return sync_form_focus(s)
 }
 
-fn persist_items(state: AppState, next_items: [model.TodoItem], ok_msg: str) -> AppState {
+// Updates items in memory only; the file is written by an explicit save.
+fn apply_items(state: AppState, next_items: [model.TodoItem], ok_msg: str) -> AppState {
     let mut s = state
-    s.items = next_items
-    if s.load_error {
-        s.status_message = "오류: 로드 실패 상태여서 자동 저장을 건너뜀 (강제 저장: s)"
-        return clamp_selection(s)
+    if storage.encode_todos(next_items) != storage.encode_todos(s.items) {
+        s.dirty = true
     }
-    match storage.save_todos(s.file_path, next_items) {
+    s.items = next_items
+    s.status_message = ok_msg
+    return clamp_selection(s)
+}
+
+fn save_items(state: AppState) -> AppState {
+    let mut s = state
+    match storage.save_todos(s.file_path, s.items) {
         Ok(_) => {
-            s.status_message = ok_msg
+            s.dirty = false
+            s.status_message = "저장 완료: {s.file_path} ({s.items.len}개)"
         }
         Err(err) => {
             s.status_message = "저장 실패: {err}"
         }
     }
-    return clamp_selection(s)
+    return s
+}
+
+fn reload_items(state: AppState) -> AppState {
+    let mut s = state
+    match storage.load_todos(s.file_path) {
+        Ok(loaded) => {
+            let prev = selected_node(s)
+            s.items = loaded
+            s.dirty = false
+            s.detail_scroll = 0
+            s.status_message = "다시 불러옴: {s.file_path} ({loaded.len}개)"
+            return match prev {
+                Some(node) => select_node_by_key(s, node.key)
+                none => clamp_selection(s)
+            }
+        }
+        Err(msg) => {
+            // Keep the current items when the file is unreadable.
+            s.status_message = "오류: {msg}"
+            return s
+        }
+    }
+}
+
+fn click_tree_node(state: AppState, idx: i64, click_count: i64) -> AppState {
+    let mut s = state
+    s.mode = Mode.Browse
+    s.detail_focused = false
+    s.list_state = ui.ListState { selected: Some(idx), scroll_offset: s.list_state.scroll_offset }
+    s.detail_scroll = 0
+    if click_count == 2 {
+        // Groups only: a double click on a work item must not toggle its completion.
+        let nodes = visible_nodes(s)
+        if idx >= 0 and idx < nodes.len and nodes[idx].is_group {
+            s.collapsed_keys = tree.toggle_group(s.collapsed_keys, nodes[idx].key)
+            s = clamp_selection(s)
+        }
+    }
+    return s
 }
 
 fn suggest_new_id(state: AppState) -> str {
@@ -473,6 +625,14 @@ pub fn handle_form_key(state: AppState, k: event.KeyEvent, memo_height: i64) -> 
 
 pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
     let mut s = state
+    if is_menu_active(s) {
+        // A regular shortcut pressed in the menu runs from the tree view.
+        s.mode = match msg {
+            Msg.MenuPrev => Mode.Menu
+            Msg.MenuNext => Mode.Menu
+            _ => Mode.Browse
+        }
+    }
     match msg {
         Msg.Noop => return app.Transition.Continue(s)
         Msg.MoveUp => {
@@ -545,7 +705,7 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
                         } else {
                             "완료"
                         }
-                        s = persist_items(s, next, "{model.format_id(it)} -> {label}")
+                        s = apply_items(s, next, "{model.format_id(it)} -> {label}")
                     }
                     Err(err) => {
                         s.status_message = err
@@ -625,6 +785,7 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
                 s.show_help = false
                 s.delete_compact = false
                 s.mode = Mode.ConfirmDelete
+                s.dialog_index = 0
                 return app.Transition.Continue(sync_form_focus(s))
             }
             s.status_message = "삭제할 작업 항목을 선택하세요."
@@ -636,6 +797,7 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
                 s.show_help = false
                 s.delete_compact = true
                 s.mode = Mode.ConfirmDelete
+                s.dialog_index = 0
                 return app.Transition.Continue(sync_form_focus(s))
             }
             s.status_message = "삭제할 작업 항목을 선택하세요."
@@ -655,7 +817,7 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
                     let prev_key = model.format_id(all_sorted[cur_pos - 1])
                     match ops.move_up(s.items, it.major, it.minor, it.patch, it.work) {
                         Ok(next) => {
-                            s = persist_items(s, next, "위로 이동: {prev_key}")
+                            s = apply_items(s, next, "위로 이동: {prev_key}")
                             s = select_node_by_key(s, prev_key)
                         }
                         Err(err) => {
@@ -680,7 +842,7 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
                     let next_key = model.format_id(all_sorted[cur_pos + 1])
                     match ops.move_down(s.items, it.major, it.minor, it.patch, it.work) {
                         Ok(next) => {
-                            s = persist_items(s, next, "아래로 이동: {next_key}")
+                            s = apply_items(s, next, "아래로 이동: {next_key}")
                             s = select_node_by_key(s, next_key)
                         }
                         Err(err) => {
@@ -715,17 +877,65 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
             s.status_message = "필터 초기화됨"
             return app.Transition.Continue(clamp_selection(s))
         }
-        Msg.SaveNow => {
-            match storage.save_todos(s.file_path, s.items) {
-                Ok(_) => {
-                    s.load_error = false
-                    s.status_message = "저장 완료: {s.file_path} ({s.items.len}개)"
-                }
-                Err(err) => {
-                    s.status_message = "저장 실패: {err}"
-                }
+        Msg.SaveNow => return app.Transition.Continue(save_items(s))
+        Msg.Reload => {
+            if s.dirty {
+                s.show_help = false
+                s.mode = Mode.ConfirmReload
+                // Start on Cancel so that Enter does not discard changes by accident.
+                s.dialog_index = 1
+                return app.Transition.Continue(s)
+            }
+            return app.Transition.Continue(reload_items(s))
+        }
+        Msg.DiscardAndReload => {
+            s.mode = Mode.Browse
+            return app.Transition.Continue(reload_items(s))
+        }
+        Msg.DialogPrev => {
+            let count = dialog_buttons(s.mode).len
+            if count > 0 {
+                s.dialog_index = (s.dialog_index + count - 1) % count
             }
             return app.Transition.Continue(s)
+        }
+        Msg.DialogNext => {
+            let count = dialog_buttons(s.mode).len
+            if count > 0 {
+                s.dialog_index = (s.dialog_index + 1) % count
+            }
+            return app.Transition.Continue(s)
+        }
+        Msg.SwitchPane => {
+            s.detail_focused = not s.detail_focused
+            return app.Transition.Continue(s)
+        }
+        Msg.ScrollDetail(rows) => return app.Transition.Continue(scroll_detail(s, rows))
+        Msg.OpenMenu => {
+            s.mode = Mode.Menu
+            s.menu_index = 0
+            s.detail_focused = false
+            return app.Transition.Continue(s)
+        }
+        Msg.CloseMenu => {
+            s.mode = Mode.Browse
+            return app.Transition.Continue(s)
+        }
+        Msg.MenuPrev => {
+            let count = menu_items().len
+            s.menu_index = (s.menu_index + count - 1) % count
+            return app.Transition.Continue(s)
+        }
+        Msg.MenuNext => {
+            let count = menu_items().len
+            s.menu_index = (s.menu_index + 1) % count
+            return app.Transition.Continue(s)
+        }
+        Msg.MenuActivate => {
+            let items = menu_items()
+            let item = items[s.menu_index]
+            s.mode = Mode.Browse
+            return update(s, item.msg)
         }
         Msg.ConfirmDelete => {
             let filtered = tree.filter_items(s.items, s.keyword, s.id_prefix)
@@ -747,7 +957,7 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
                     Ok(next) => {
                         s.mode = Mode.Browse
                         s.delete_compact = false
-                        s = persist_items(s, next, action_msg)
+                        s = apply_items(s, next, action_msg)
                     }
                     Err(err) => {
                         s.mode = Mode.Browse
@@ -856,7 +1066,7 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
                         Ok(next) => {
                             s.mode = Mode.Browse
                             s.form_insert_shift = false
-                            s = persist_items(s, next, label)
+                            s = apply_items(s, next, label)
                             s = select_node_by_key(s, model.format_id(new_item))
                         }
                         Err(err) => {
@@ -868,7 +1078,7 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
                     match ops.edit_item(s.items, parts.0, parts.1, parts.2, parts.3, title, memo) {
                         Ok(next) => {
                             s.mode = Mode.Browse
-                            s = persist_items(s, next, "수정됨: {parts.0}.{parts.1}.{parts.2}-{parts.3}")
+                            s = apply_items(s, next, "수정됨: {parts.0}.{parts.1}.{parts.2}-{parts.3}")
                         }
                         Err(err) => {
                             s.status_message = err
@@ -879,8 +1089,103 @@ pub fn update(state: AppState, msg: Msg) -> app.Transition<AppState> {
             }
             return app.Transition.Continue(sync_form_focus(s))
         }
-        Msg.Quit => return app.Transition.Exit(s)
+        Msg.Quit => {
+            if s.dirty {
+                s.show_help = false
+                s.mode = Mode.ConfirmQuit
+                s.dialog_index = 0
+                return app.Transition.Continue(s)
+            }
+            return app.Transition.Exit(s)
+        }
+        Msg.SaveAndQuit => {
+            s.mode = Mode.Browse
+            s = save_items(s)
+            if s.dirty {
+                // The save failed: stay open so that the changes are not lost.
+                return app.Transition.Continue(s)
+            }
+            return app.Transition.Exit(s)
+        }
+        Msg.DiscardAndQuit => return app.Transition.Exit(s)
     }
+}
+
+// Returns the next state when the event belongs to the splitter, otherwise none.
+fn handle_splitter_mouse(state: AppState, hits: [ui.HitRegion], m: event.MouseEvent) -> AppState? {
+    let mut s = state
+    match m.kind {
+        event.MouseEventKind.Down(event.MouseButton.Left) => {
+            s.splitter_dragging = match find_hit_area(hits, "splitter") {
+                // The grab zone also covers the pane borders on both sides.
+                Some(a) => m.position.col >= a.x - 1 and m.position.col <= a.x + 1 and m.position.row >= a.y and m.position.row < a.y + a.height
+                none => false
+            }
+            if s.splitter_dragging {
+                return Some(s)
+            }
+            return none
+        }
+        event.MouseEventKind.Drag(event.MouseButton.Left) => {
+            if not s.splitter_dragging {
+                return none
+            }
+            match find_hit_area(hits, "body") {
+                Some(a) => {
+                    if a.width > 0 {
+                        // Round up so that the layout's floor division lands on the mouse column.
+                        let tree_width = (m.position.col - a.x).max(0)
+                        s.split_permille = ((tree_width * 1000 + a.width - 1) / a.width).max(200).min(800)
+                    }
+                }
+                none => {}
+            }
+            return Some(s)
+        }
+        event.MouseEventKind.ScrollUp => return none
+        event.MouseEventKind.ScrollDown => return none
+        _ => {
+            // Release, or a plain move after a release outside the window was missed.
+            if not s.splitter_dragging {
+                return none
+            }
+            s.splitter_dragging = false
+            return Some(s)
+        }
+    }
+}
+
+// Mirrors the offset `ui.list` renders with: the selected row is always kept visible.
+fn tree_scroll_offset(state: AppState) -> i64 {
+    let offset = state.list_state.scroll_offset
+    return match state.list_state.selected {
+        Some(sel) => if sel < offset {
+            sel
+        } else if sel >= offset + state.tree_height {
+            sel - state.tree_height + 1
+        } else {
+            offset
+        }
+        none => offset
+    }
+}
+
+// One symbol per visible row; requires 0 < height < total.
+fn scrollbar_text(total: i64, height: i64, offset: i64) -> str {
+    let thumb_h = (height * height / total).max(1)
+    let max_scroll = total - height
+    let thumb_y = offset.min(max_scroll).max(0) * (height - thumb_h) / max_scroll
+    let mut rows: [str] = []
+    let mut r = 0
+    while r < height {
+        if r >= thumb_y and r < thumb_y + thumb_h {
+            rows.push("█")
+        } else {
+            rows.push("│")
+        }
+        r += 1
+    }
+    return rows.join("\n")
 }
 
 fn detail_text_for_state(state: AppState, filtered: [model.TodoItem]) -> str {
@@ -907,19 +1212,43 @@ fn detail_text_for_state(state: AppState, filtered: [model.TodoItem]) -> str {
     }
 }
 
+fn scroll_detail(state: AppState, rows: i64) -> AppState {
+    let mut s = state
+    if s.detail_width <= 0 or s.detail_height <= 0 {
+        return s
+    }
+    let filtered = tree.filter_items(s.items, s.keyword, s.id_prefix)
+    let spec = ui.Paragraph { text: detail_text_for_state(s, filtered), wrap: ui.WrapMode.Word, scroll_offset: s.detail_scroll }
+    // On overflow the scrollbar takes one column, so the text wraps one column earlier.
+    let text_width = if ui.paragraph_line_count(spec, s.detail_width) > s.detail_height {
+        (s.detail_width - 1).max(1)
+    } else {
+        s.detail_width
+    }
+    s.detail_scroll = ui.paragraph_scroll_by(spec, text_width, s.detail_height, rows).scroll_offset
+    return s
+}
+
+fn unsaved_modal() -> ui.Modal {
+    return ui.Modal { title: Some("Unsaved Changes"), width: layout.Constraint.Percentage(70), height: layout.Constraint.Fixed(7), backdrop_style: style.dim(style.default_style()) }
+}
+
 fn modal_spec_for_state(state: AppState) -> ui.Modal? {
     let dim_st = style.dim(style.default_style())
     match state.mode {
         Mode.Add => return Some(ui.Modal { title: Some("Add Task"), width: layout.Constraint.Percentage(82), height: layout.Constraint.Percentage(82), backdrop_style: dim_st })
         Mode.Edit => return Some(ui.Modal { title: Some("Edit Task"), width: layout.Constraint.Percentage(82), height: layout.Constraint.Percentage(82), backdrop_style: dim_st })
         Mode.ConfirmDelete => return Some(ui.Modal { title: Some("Confirm Delete"), width: layout.Constraint.Percentage(60), height: layout.Constraint.Fixed(8), backdrop_style: dim_st })
+        Mode.ConfirmQuit => return Some(unsaved_modal())
+        Mode.ConfirmReload => return Some(unsaved_modal())
         Mode.Filter => return Some(ui.Modal { title: Some("Search & Filter"), width: layout.Constraint.Percentage(70), height: layout.Constraint.Fixed(10), backdrop_style: dim_st })
         Mode.Browse => {
             if state.show_help {
-                return Some(ui.Modal { title: Some("Help"), width: layout.Constraint.Percentage(72), height: layout.Constraint.Fixed(16), backdrop_style: dim_st })
+                return Some(ui.Modal { title: Some("Help"), width: layout.Constraint.Percentage(72), height: layout.Constraint.Fixed(20), backdrop_style: dim_st })
             }
             return none
         }
+        Mode.Menu => return none
     }
 }
 
@@ -930,6 +1259,7 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
     let hl_st = style.bold(style.bg(style.fg(style.default_style(), style.Color.Black), style.Color.Rgb(80, 220, 160)))
     let badge_st = style.bold(style.bg(style.fg(style.default_style(), style.Color.Black), style.Color.Rgb(80, 220, 160)))
 
+    let menu_active = is_menu_active(state)
     let nodes = visible_nodes(state)
     let filtered = tree.filter_items(state.items, state.keyword, state.id_prefix)
     let done = completed_count(state.items)
@@ -949,14 +1279,27 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
         list_items.push(ui.ListItem { text: tree.format_tree_line(n), style: st })
     }
 
-    let header = ui.rich_text<Msg>([
+    let is_error_msg = state.status_message.starts_with("오류:") or state.status_message.starts_with("저장 실패:")
+    let message_st = if is_error_msg {
+        style.fg(style.default_style(), style.Color.BrightRed)
+    } else {
+        dim_st
+    }
+    let status_bar = ui.rich_text<Msg>([
         ui.span(" TODO ", badge_st),
         ui.span("  파일: ", dim_st),
         ui.span(state.file_path, accent),
+        ui.span(if state.dirty {
+            " [수정됨]"
+        } else {
+            ""
+        }, style.bold(style.fg(style.default_style(), style.Color.Yellow))),
         ui.span("  완료: ", dim_st),
         ui.span("{done}/{state.items.len}", style.fg(style.default_style(), style.Color.Yellow)),
         ui.span("  필터: ", dim_st),
-        ui.span(filter_summary(state), style.fg(style.default_style(), style.Color.Cyan))
+        ui.span(filter_summary(state), style.fg(style.default_style(), style.Color.Cyan)),
+        ui.span("  | ", dim_st),
+        ui.span(state.status_message, message_st)
     ])
 
     let progress = ui.gauge<Msg>(ui.Gauge {
@@ -964,21 +1307,42 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
         bar_style: style.fg(style.default_style(), style.Color.Rgb(80, 220, 160))
     })
 
+    let tree_list = ui.focusable(ui.FocusId { id: "tree" }, ui.list<Msg>(list_items, state.list_state, hl_st))
+    let tree_body = if state.tree_height > 0 and nodes.len > state.tree_height {
+        ui.row_with(
+            layout.Layout { constraints: [layout.Constraint.Fill(1), layout.Constraint.Fixed(1)] },
+            [tree_list, ui.paragraph<Msg>(ui.Paragraph {
+                text: scrollbar_text(nodes.len, state.tree_height, tree_scroll_offset(state)),
+                style: dim_st,
+                wrap: ui.WrapMode.NoWrap
+            })]
+        )
+    } else {
+        tree_list
+    }
     let tree_pane = ui.block_with(
         ui.Block {
             title: Some("Tree ({nodes.len})"),
             border: ui.BorderStyle.Rounded,
-            border_style: accent
+            border_style: if menu_active or state.detail_focused {
+                border_st
+            } else {
+                accent
+            }
         },
-        [ui.focusable(ui.FocusId { id: "tree" }, ui.list<Msg>(list_items, state.list_state, hl_st))]
+        [tree_body]
     )
 
     let detail_text = detail_text_for_state(state, filtered)
     let detail_pane = ui.block_with(
         ui.Block {
-            title: Some("Detail Memo (Wheel: Scroll)"),
+            title: Some("Detail Memo (Tab / Wheel: Scroll)"),
             border: ui.BorderStyle.Rounded,
-            border_style: border_st,
+            border_style: if state.detail_focused and not menu_active {
+                accent
+            } else {
+                border_st
+            },
             padding: geometry.padding_xy(1, 0)
         },
         [ui.focusable(ui.FocusId { id: "detail" }, ui.paragraph<Msg>(ui.Paragraph {
@@ -989,23 +1353,48 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
         }))]
     )
 
-    let body = ui.row_with(
-        layout.Layout {
-            constraints: [layout.Constraint.Percentage(55), layout.Constraint.Percentage(45)],
-            spacing: 1
-        },
-        [tree_pane, detail_pane]
-    )
-
-    let is_error_msg = state.status_message.starts_with("오류:") or state.status_message.starts_with("저장 실패:")
-    let footer_st = if is_error_msg {
-        style.fg(style.default_style(), style.Color.BrightRed)
-    } else {
-        dim_st
+    // Pane height is the tree height plus its two border rows.
+    let mut splitter_rows: [str] = []
+    let mut splitter_row = 0
+    while splitter_row < state.tree_height + 2 {
+        splitter_rows.push("│")
+        splitter_row += 1
     }
-    let footer = ui.styled_text<Msg>(
-        "a:추가 i/o:삽입 e:편집 d/D:삭제 J/K:이동 /:검색 f:필터 s:저장 ?:도움말 q:종료 | {state.status_message}",
-        footer_st
+    let splitter = ui.focusable(ui.FocusId { id: "splitter" }, ui.paragraph<Msg>(ui.Paragraph {
+        text: splitter_rows.join("\n"),
+        style: if state.splitter_dragging {
+            accent
+        } else {
+            dim_st
+        },
+        wrap: ui.WrapMode.NoWrap
+    }))
+
+    let body = ui.focusable(ui.FocusId { id: "body" }, ui.row_with(
+        layout.Layout {
+            constraints: [layout.Constraint.Ratio(state.split_permille, 1000), layout.Constraint.Fixed(1), layout.Constraint.Fill(1)]
+        },
+        [tree_pane, splitter, detail_pane]
+    ))
+
+    let menu_st = style.bg(style.fg(style.default_style(), style.Color.White), style.Color.Rgb(40, 60, 85))
+    let menu = menu_items()
+    let mut menu_nodes: [ui.Node<Msg>] = []
+    let mut menu_constraints: [layout.Constraint] = []
+    let mut mi = menu_start(state, menu)
+    while mi < menu.len {
+        let item_st = if menu_active and mi == state.menu_index {
+            hl_st
+        } else {
+            menu_st
+        }
+        menu_nodes.push(ui.focusable(ui.FocusId { id: "menu-{mi}" }, ui.styled_text<Msg>(menu[mi].label, item_st)))
+        menu_constraints.push(layout.Constraint.Fixed(buffer.display_width(menu[mi].label)))
+        mi += 1
+    }
+    let menu_bar = ui.block_with(
+        ui.Block { border: ui.BorderStyle.Borderless, style: menu_st },
+        [ui.row_with(layout.Layout { constraints: menu_constraints, spacing: 1 }, menu_nodes)]
     )
 
     let main_screen = ui.block_with(
@@ -1021,13 +1410,13 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
                 layout.Layout {
                     constraints: [
                         layout.Constraint.Fixed(1),
-                        layout.Constraint.Fixed(1),
                         layout.Constraint.Fill(1),
+                        layout.Constraint.Fixed(1),
                         layout.Constraint.Fixed(1)
                     ],
                     spacing: 0
                 },
-                [header, progress, body, footer]
+                [menu_bar, body, status_bar, progress]
             )
         ]
     )
@@ -1079,7 +1468,7 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
                         spacing: 1
                     },
                     [
-                        ui.button("Save (Ctrl+S)", Msg.SubmitForm, true, accent),
+                        ui.button("Apply (Ctrl+S)", Msg.SubmitForm, true, accent),
                         ui.button("Cancel (Esc)", Msg.CancelMode, false, border_st),
                         ui.styled_text<Msg>("Tab/클릭: 포커스 이동", dim_st)
                     ]
@@ -1088,6 +1477,24 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
         )
         return ui.modal(modal_spec, form_body)
     }
+
+    let red_st = style.fg(style.default_style(), style.Color.BrightRed)
+    let buttons = dialog_buttons(state.mode)
+    let mut button_nodes: [ui.Node<Msg>] = []
+    let mut button_widths: [layout.Constraint] = []
+    let mut bi = 0
+    while bi < buttons.len {
+        let button_st = match buttons[bi].msg {
+            Msg.SaveAndQuit => accent
+            Msg.CancelMode => border_st
+            _ => red_st
+        }
+        button_nodes.push(ui.button(buttons[bi].label, buttons[bi].msg, bi == state.dialog_index, button_st))
+        // "[ label ]"
+        button_widths.push(layout.Constraint.Fixed(buffer.display_width(buttons[bi].label) + 4))
+        bi += 1
+    }
+    let button_row = ui.row_with(layout.Layout { constraints: button_widths, spacing: 1 }, button_nodes)
 
     let is_delete_modal = match state.mode {
         Mode.ConfirmDelete => true
@@ -1105,17 +1512,6 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
             text: "다음 항목을 삭제하시겠습니까?\n\n{target_txt}",
             wrap: ui.WrapMode.Word
         })
-        let btns = ui.row_with(
-            layout.Layout {
-                constraints: [layout.Constraint.Fixed(18), layout.Constraint.Fixed(14), layout.Constraint.Fill(1)],
-                spacing: 1
-            },
-            [
-                ui.button("Delete (y/Enter)", Msg.ConfirmDelete, true, style.fg(style.default_style(), style.Color.BrightRed)),
-                ui.button("Cancel (n/Esc)", Msg.CancelMode, false, border_st),
-                ui.styled_text<Msg>("", dim_st)
-            ]
-        )
         return ui.modal(
             ui.Modal {
                 title: Some("Confirm Delete"),
@@ -1128,9 +1524,30 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
                     constraints: [layout.Constraint.Fill(1), layout.Constraint.Fixed(1)],
                     spacing: 0
                 },
-                [msg_node, btns]
+                [msg_node, button_row]
             )
         )
+    }
+
+    let unsaved_prompt: str? = match state.mode {
+        Mode.ConfirmQuit => Some("저장하지 않은 수정 사항이 있습니다. 저장하고 종료할까요?")
+        Mode.ConfirmReload => Some("저장하지 않은 수정 사항이 있습니다. 버리고 파일을 다시 읽을까요?")
+        _ => none
+    }
+    match unsaved_prompt {
+        Some(prompt) => {
+            return ui.modal(
+                unsaved_modal(),
+                ui.column_with(
+                    layout.Layout { constraints: [layout.Constraint.Fill(1), layout.Constraint.Fixed(1)] },
+                    [
+                        ui.paragraph<Msg>(ui.Paragraph { text: prompt, wrap: ui.WrapMode.Word }),
+                        button_row
+                    ]
+                )
+            )
+        }
+        none => {}
     }
 
     let is_filter_modal = match state.mode {
@@ -1189,14 +1606,14 @@ pub fn view(state: AppState) -> ui.Node<Msg> {
 
     if state.show_help {
         let help_text = ui.paragraph<Msg>(ui.Paragraph {
-            text: "Avocet TODO 단축키\n\n- Up / Down / 마우스 클릭·휠: 트리 이동·선택\n- Left / Right: 그룹 접기 / 펼치기\n- Enter / Space: 그룹·완료 토글 | x: 완료 토글\n- a: 추가 | i / o: 앞·뒤 중간 삽입(+1 shift)\n- e: 편집 | d: 삭제 | D: 삭제 후 번호 당기기\n- K / J (Alt+Up/Down): 항목 위·아래 이동\n- / : 검색어 | f: 번호 필터 | c: 필터 초기화 | s: 저장\n- 편집 창: Ctrl+Left/Right 단어 이동, Shift+화살표/드래그 선택, Ctrl+C/X/V/A\n- ? / h: 도움말 | q / Esc / Ctrl+C: 닫기·종료",
+            text: "Avocet TODO 단축키\n\n- Up / Down / 마우스 클릭·휠: 트리 이동·선택\n- Left / Right / 더블 클릭: 그룹 접기 / 펼치기\n- Enter / Space: 그룹·완료 토글 | x: 완료 토글\n- a: 추가 | i / o: 앞·뒤 중간 삽입(+1 shift)\n- e: 편집 | d: 삭제 | D: 삭제 후 번호 당기기\n- K / J (Alt+Up/Down): 항목 위·아래 이동\n- Tab: 트리 / 상세 전환 | 상세: Up / Down / PgUp / PgDn 스크롤\n- 가운데 경계선 드래그: 창 너비 조절\n- / : 검색어 | f: 번호 필터 | c: 필터 초기화 | s: 파일에 저장 | r: 다시 읽기\n- 편집 창: Ctrl+Left/Right 단어 이동, Shift+화살표/드래그 선택, Ctrl+C/X/V/A\n- Esc: 메뉴바 (Left / Right 이동, Enter 실행, Esc 트리로)\n- ? / h: 도움말 | q / Ctrl+C: 종료 (미저장 시 확인)",
             wrap: ui.WrapMode.Word
         })
         return ui.modal(
             ui.Modal {
                 title: Some("Help"),
                 width: layout.Constraint.Percentage(72),
-                height: layout.Constraint.Fixed(16),
+                height: layout.Constraint.Fixed(20),
                 backdrop_style: dim_st
             },
             ui.column([help_text, ui.button("Close", Msg.ToggleHelp, true, accent)])
@@ -1216,10 +1633,7 @@ pub fn map_event(state: AppState, ev: event.Event) -> Msg? {
     if not in_form and event.is_ctrl_c(ev) {
         return Some(Msg.Quit)
     }
-    let in_delete = match state.mode {
-        Mode.ConfirmDelete => true
-        _ => false
-    }
+    let buttons = dialog_buttons(state.mode)
     match ev {
         event.Event.Paste(txt) => {
             if in_form {
@@ -1260,28 +1674,81 @@ pub fn map_event(state: AppState, ev: event.Event) -> Msg? {
                     _ => return none
                 }
             }
-            if in_delete {
+            if not buttons.is_empty() {
                 match k.code {
                     event.KeyCode.Esc => return Some(Msg.CancelMode)
-                    event.KeyCode.Enter => return Some(Msg.ConfirmDelete)
+                    event.KeyCode.Left => return Some(Msg.DialogPrev)
+                    event.KeyCode.BackTab => return Some(Msg.DialogPrev)
+                    event.KeyCode.Right => return Some(Msg.DialogNext)
+                    event.KeyCode.Tab => return Some(Msg.DialogNext)
+                    event.KeyCode.Enter => return Some(buttons[state.dialog_index].msg)
                     event.KeyCode.Char(ch) => {
+                        if ch == " " {
+                            return Some(buttons[state.dialog_index].msg)
+                        }
                         if ch == "y" or ch == "Y" {
-                            return Some(Msg.ConfirmDelete)
+                            return Some(buttons[0].msg)
                         }
                         if ch == "n" or ch == "N" {
-                            return Some(Msg.CancelMode)
+                            return Some(buttons[1].msg)
                         }
                         return none
                     }
                     _ => return none
                 }
             }
+            if is_menu_active(state) {
+                match k.code {
+                    event.KeyCode.Esc => return Some(Msg.CloseMenu)
+                    event.KeyCode.Left => return Some(Msg.MenuPrev)
+                    event.KeyCode.Right => return Some(Msg.MenuNext)
+                    event.KeyCode.Up => return none
+                    event.KeyCode.Down => return none
+                    event.KeyCode.Tab => return none
+                    event.KeyCode.BackTab => return none
+                    event.KeyCode.Enter => return Some(Msg.MenuActivate)
+                    event.KeyCode.Char(ch) => {
+                        if ch == " " {
+                            return Some(Msg.MenuActivate)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if state.detail_focused and not is_menu_active(state) and not state.show_help {
+                match k.code {
+                    event.KeyCode.Up => return Some(Msg.ScrollDetail(-1))
+                    event.KeyCode.Down => return Some(Msg.ScrollDetail(1))
+                    event.KeyCode.PageUp => return Some(Msg.ScrollDetail(-state.detail_height))
+                    event.KeyCode.PageDown => return Some(Msg.ScrollDetail(state.detail_height))
+                    // Tree-only keys must not change the tree while the detail pane has focus.
+                    event.KeyCode.Left => return none
+                    event.KeyCode.Right => return none
+                    event.KeyCode.Enter => return none
+                    event.KeyCode.Char(ch) => {
+                        if ch == " " {
+                            return none
+                        }
+                    }
+                    _ => {}
+                }
+            }
             match k.code {
+                event.KeyCode.Tab => return if state.show_help {
+                    none
+                } else {
+                    Some(Msg.SwitchPane)
+                }
+                event.KeyCode.BackTab => return if state.show_help {
+                    none
+                } else {
+                    Some(Msg.SwitchPane)
+                }
                 event.KeyCode.Esc => {
                     if state.show_help {
                         return Some(Msg.ToggleHelp)
                     }
-                    return Some(Msg.Quit)
+                    return Some(Msg.OpenMenu)
                 }
                 event.KeyCode.Up => {
                     if k.modifiers.alt {
@@ -1349,6 +1816,9 @@ pub fn map_event(state: AppState, ev: event.Event) -> Msg? {
                     if ch == "s" {
                         return Some(Msg.SaveNow)
                     }
+                    if ch == "r" {
+                        return Some(Msg.Reload)
+                    }
                     if ch == "?" or ch == "h" {
                         return Some(Msg.ToggleHelp)
                     }
@@ -1371,6 +1841,27 @@ pub fn run(file_path: str) -> Result<(), error.TerminalError> {
     while running {
         let node_tree = view(state)
         let rr = app.render_tree(sess, node_tree)?
+
+        // The tree height is only known after layout; the next tick redraws with it.
+        match find_hit_area(rr.hits, "tree") {
+            Some(tr_area) => {
+                state.tree_height = tr_area.height
+            }
+            none => {}
+        }
+        match find_hit_area(rr.hits, "detail") {
+            Some(detail_area) => {
+                state.detail_width = detail_area.width
+                state.detail_height = detail_area.height
+            }
+            none => {}
+        }
+        match find_hit_area(rr.hits, "body") {
+            Some(body_area) => {
+                state.menu_width = body_area.width
+            }
+            none => {}
+        }
 
         match app.next_event(sess)? {
             Some(ev) => {
@@ -1399,6 +1890,42 @@ pub fn run(file_path: str) -> Result<(), error.TerminalError> {
                                 }
                             }
                             none => {}
+                        }
+                        let modal_open = match modal_spec_for_state(state) {
+                            Some(_) => true
+                            none => false
+                        }
+                        if not handled and not modal_open {
+                            match handle_splitter_mouse(state, rr.hits, m) {
+                                Some(next) => {
+                                    state = next
+                                    handled = true
+                                }
+                                none => {}
+                            }
+                            let is_left_down = match m.kind {
+                                event.MouseEventKind.Down(event.MouseButton.Left) => true
+                                _ => false
+                            }
+                            if not handled and is_left_down {
+                                match menu_hit_index(rr.hits, m.position) {
+                                    Some(clicked) => {
+                                        state.mode = Mode.Menu
+                                        state.menu_index = clicked
+                                        match update(state, Msg.MenuActivate) {
+                                            app.Transition.Continue(n) => {
+                                                state = n
+                                            }
+                                            app.Transition.Exit(n) => {
+                                                state = n
+                                                running = false
+                                            }
+                                        }
+                                        handled = true
+                                    }
+                                    none => {}
+                                }
+                            }
                         }
                         if not handled and in_form {
                             let next_order = app.dispatch_focus(rr.hits, form_focus_order(state.mode, state.form_field), ev)
@@ -1461,8 +1988,7 @@ pub fn run(file_path: str) -> Result<(), error.TerminalError> {
                                     match m.kind {
                                         event.MouseEventKind.Down(event.MouseButton.Left) => match ui.hit_list_index(tr_area, state.list_state, nodes.len, m.position) {
                                             Some(idx) => {
-                                                state.list_state = ui.ListState { selected: Some(idx), scroll_offset: state.list_state.scroll_offset }
-                                                state.detail_scroll = 0
+                                                state = click_tree_node(state, idx, m.click_count)
                                                 handled = true
                                             }
                                             none => {}
@@ -1486,18 +2012,23 @@ pub fn run(file_path: str) -> Result<(), error.TerminalError> {
                             }
                             match find_hit_area(rr.hits, "detail") {
                                 Some(pa) => {
-                                    let filtered = tree.filter_items(state.items, state.keyword, state.id_prefix)
-                                    let pspec = ui.Paragraph { text: detail_text_for_state(state, filtered), wrap: ui.WrapMode.Word, scroll_offset: state.detail_scroll, show_scrollbar: true }
                                     match m.kind {
+                                        event.MouseEventKind.Down(event.MouseButton.Left) => {
+                                            if geometry.rect_contains(pa, m.position) {
+                                                state.mode = Mode.Browse
+                                                state.detail_focused = true
+                                                handled = true
+                                            }
+                                        }
                                         event.MouseEventKind.ScrollUp => {
                                             if geometry.rect_contains(pa, m.position) {
-                                                state.detail_scroll = ui.paragraph_scroll_by(pspec, pa.width, pa.height, -1).scroll_offset
+                                                state = scroll_detail(state, -1)
                                                 handled = true
                                             }
                                         }
                                         event.MouseEventKind.ScrollDown => {
                                             if geometry.rect_contains(pa, m.position) {
-                                                state.detail_scroll = ui.paragraph_scroll_by(pspec, pa.width, pa.height, 1).scroll_offset
+                                                state = scroll_detail(state, 1)
                                                 handled = true
                                             }
                                         }
@@ -1621,7 +2152,7 @@ test "MVU init_state, update, map_event quit, and offscreen render" {
     }
     let esc_ev = event.Event.Key(event.KeyEvent { code: event.KeyCode.Esc })
     assert match map_event(state, esc_ev) {
-        Some(Msg.Quit) => true
+        Some(Msg.OpenMenu) => true
         _ => false
     }
 
@@ -1690,7 +2221,7 @@ test "tree navigation collapses, expands, clamps selection, and toggles help mod
     let _ = ui.render_node(buf, area, view(helped))
 }
 
-test "add, edit, and confirm delete use TextArea and persist to todo file" {
+test "add, edit, and confirm delete use TextArea and persist on explicit save" {
     let tmp = path.join(fs.temp_dir(), "avocet_todo_tui_crud_test.json")
     if fs.exists(tmp) {
         let _ = fs.remove_file(tmp)
@@ -1784,6 +2315,10 @@ test "add, edit, and confirm delete use TextArea and persist to todo file" {
     }
     assert s.items[0].title == "새 작업 수정"
 
+    assert s.dirty
+    assert not fs.exists(tmp)
+    s = save_items(s)
+    assert not s.dirty
     let reloaded = init_state(tmp)
     assert reloaded.items.len == 1
     assert reloaded.items[0].memo == "### 메모\n- 항목 1"
@@ -1805,6 +2340,8 @@ test "add, edit, and confirm delete use TextArea and persist to todo file" {
         }
     }
     assert s.items.len == 0
+    assert init_state(tmp).items.len == 1
+    s = save_items(s)
     assert init_state(tmp).items.len == 0
 
     let _ = fs.remove_file(tmp)
@@ -1927,13 +2464,12 @@ test "tui search and prefix filter modal updates tree view and clears cleanly" {
     assert filter_summary(s) == "없음"
 }
 
-test "load error skips auto-save overwrite and SaveNow persists explicitly" {
+test "edits after a load error leave the file untouched until SaveNow" {
     let tmp = path.join(fs.temp_dir(), "avocet_todo_corrupt_guard_test.json")
     let corrupt_raw = "{{corrupt json"
     let _ = fs.write_text(tmp, corrupt_raw)
 
     let mut s = init_state(tmp)
-    assert s.load_error == true
     assert s.status_message.starts_with("오류:")
 
     s = match update(s, Msg.OpenAdd) {
@@ -1975,8 +2511,505 @@ test "load error skips auto-save overwrite and SaveNow persists explicitly" {
             return
         }
     }
-    assert s.load_error == false
+    assert not s.dirty
     assert init_state(tmp).items.len == 1
+
+    let _ = fs.remove_file(tmp)
+}
+
+test "r key reloads file, keeps selection, and guards against corrupt file" {
+    let tmp = path.join(fs.temp_dir(), "avocet_todo_reload_test.json")
+    let a = model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "A", memo: "", completed: false }
+    let b = model.TodoItem { major: 0, minor: 1, patch: 0, work: 1, title: "B", memo: "", completed: false }
+    let c = model.TodoItem { major: 0, minor: 1, patch: 0, work: 2, title: "C", memo: "", completed: false }
+    let _ = storage.save_todos(tmp, [b])
+
+    let mut s = init_state(tmp)
+    s.list_state = ui.ListState { selected: Some(visible_nodes(s).len - 1) }
+    assert s.items[selected_item_index(s)].title == "B"
+
+    let r_ev = event.Event.Key(event.KeyEvent { code: event.KeyCode.Char("r") })
+    assert match map_event(s, r_ev) {
+        Some(Msg.Reload) => true
+        _ => false
+    }
+
+    let _ = storage.save_todos(tmp, [a, b, c])
+    s = match update(s, Msg.Reload) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items.len == 3
+    assert s.items[selected_item_index(s)].title == "B"
+
+    let _ = fs.write_text(tmp, "{{corrupt json")
+    s = match update(s, Msg.Reload) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items.len == 3
+    assert s.status_message.starts_with("오류:")
+
+    let _ = storage.save_todos(tmp, [a])
+    s = match update(s, Msg.Reload) {
+        app.Transition.Continue(n) => n
+        app.Transition.Exit(_) => {
+            assert false
+            return
+        }
+    }
+    assert s.items.len == 1
+    assert match selected_node(s) {
+        Some(_) => true
+        none => false
+    }
+
+    let _ = fs.remove_file(tmp)
+}
+
+test "double click toggles group expansion and leaves work items unchanged" {
+    let mut s = init_state(storage.default_path())
+    let initial_nodes = visible_nodes(s)
+    let total = initial_nodes.len
+    assert total > 3
+    assert initial_nodes[0].is_group
+    assert not initial_nodes[3].is_group
+
+    s = click_tree_node(s, 0, 1)
+    assert visible_nodes(s).len == total
+    s = click_tree_node(s, 0, 2)
+    assert visible_nodes(s).len < total
+    let collapsed_nodes = visible_nodes(s)
+    assert not collapsed_nodes[0].expanded
+    s = click_tree_node(s, 0, 3)
+    assert visible_nodes(s).len == collapsed_nodes.len
+    s = click_tree_node(s, 0, 2)
+    assert visible_nodes(s).len == total
+
+    let before = storage.encode_todos(s.items)
+    s = click_tree_node(s, 3, 2)
+    assert visible_nodes(s).len == total
+    assert storage.encode_todos(s.items) == before
+    assert match s.list_state.selected {
+        Some(i) => i == 3
+        none => false
+    }
+}
+
+fn cell_symbol(buf: buffer.Buffer, col: i64, row: i64) -> str {
+    return match buffer.get_cell(buf, col, row) {
+        Some(c) => c.symbol
+        none => ""
+    }
+}
+
+test "tree scrollbar appears only on overflow and follows the scroll offset" {
+    assert scrollbar_text(20, 10, 0) == "█\n█\n█\n█\n█\n│\n│\n│\n│\n│"
+    assert scrollbar_text(20, 10, 10) == "│\n│\n│\n│\n│\n█\n█\n█\n█\n█"
+    assert scrollbar_text(20, 10, 99) == scrollbar_text(20, 10, 10)
+
+    let mut items: [model.TodoItem] = []
+    let mut i = 0
+    while i < 60 {
+        items.push(model.TodoItem { major: 0, minor: 1, patch: 0, work: i, title: "T", memo: "", completed: false })
+        i += 1
+    }
+    let mut s = AppState { file_path: "unused.json", items: items }
+    let area = geometry.rect(0, 0, 100, 28)
+    let mut buf = buffer.new_buffer(area)
+    let rr = ui.render_node(buf, area, view(s))
+    let full = match find_hit_area(rr.hits, "tree") {
+        Some(a) => a
+        none => {
+            assert false
+            return
+        }
+    }
+    assert full.height > 0 and full.height < 60
+    let bar_x = full.x + full.width - 1
+    let bottom = full.y + full.height - 1
+
+    s.tree_height = full.height
+    buffer.clear(buf)
+    let rr_bar = ui.render_node(buf, area, view(s))
+    let narrowed = match find_hit_area(rr_bar.hits, "tree") {
+        Some(a) => a
+        none => {
+            assert false
+            return
+        }
+    }
+    assert narrowed.height == full.height
+    assert narrowed.width == full.width - 1
+    let top_cell = cell_symbol(buf, bar_x, full.y)
+    let bottom_cell = cell_symbol(buf, bar_x, bottom)
+    assert top_cell == "█"
+    assert bottom_cell == "│"
+
+    s.list_state = ui.ListState { selected: Some(visible_nodes(s).len - 1) }
+    buffer.clear(buf)
+    let _ = ui.render_node(buf, area, view(s))
+    let top_end = cell_symbol(buf, bar_x, full.y)
+    let bottom_end = cell_symbol(buf, bar_x, bottom)
+    assert top_end == "│"
+    assert bottom_end == "█"
+
+    s.collapsed_keys = ["0"]
+    s = clamp_selection(s)
+    buffer.clear(buf)
+    let rr_fit = ui.render_node(buf, area, view(s))
+    assert match find_hit_area(rr_fit.hits, "tree") {
+        Some(a) => a.width == full.width
+        none => false
+    }
+}
+
+fn hit_or_empty(hits: [ui.HitRegion], id: str) -> geometry.Rect {
+    return match find_hit_area(hits, id) {
+        Some(a) => a
+        none => geometry.rect(0, 0, 0, 0)
+    }
+}
+
+fn left_mouse(kind: event.MouseEventKind, col: i64, row: i64) -> event.MouseEvent {
+    return event.MouseEvent { kind: kind, position: geometry.position(col, row) }
+}
+
+test "splitter drag follows the mouse, clamps, and ends on release" {
+    let area = geometry.rect(0, 0, 173, 30)
+    let down = event.MouseEventKind.Down(event.MouseButton.Left)
+    let drag = event.MouseEventKind.Drag(event.MouseButton.Left)
+    let up = event.MouseEventKind.Up(event.MouseButton.Left)
+    let mut s = init_state(storage.default_path())
+    s.tree_height = 10
+    let mut buf = buffer.new_buffer(area)
+    let rr = ui.render_node(buf, area, view(s))
+    let sp = hit_or_empty(rr.hits, "splitter")
+    let body = hit_or_empty(rr.hits, "body")
+    assert sp.width == 1
+    assert cell_symbol(buf, sp.x, sp.y) == "│"
+
+    // Shortcuts are on the first row; status and progress are below the body.
+    assert body.y == 2
+    assert body.y + body.height == area.height - 3
+
+    // Outside the grab zone, and dragging without a grab, are ignored.
+    assert match handle_splitter_mouse(s, rr.hits, left_mouse(down, sp.x + 2, sp.y)) {
+        Some(_) => false
+        none => true
+    }
+    assert match handle_splitter_mouse(s, rr.hits, left_mouse(drag, 60, sp.y)) {
+        Some(_) => false
+        none => true
+    }
+
+    s = handle_splitter_mouse(s, rr.hits, left_mouse(down, sp.x - 1, sp.y + 1)) ?? s
+    assert s.splitter_dragging
+    let mut col = 50
+    while col < 120 {
+        s = handle_splitter_mouse(s, rr.hits, left_mouse(drag, col, sp.y)) ?? s
+        buffer.clear(buf)
+        let moved = ui.render_node(buf, area, view(s))
+        let moved_sp = hit_or_empty(moved.hits, "splitter")
+        assert moved_sp.x == col
+        col += 1
+    }
+
+    s = handle_splitter_mouse(s, rr.hits, left_mouse(drag, 0, sp.y)) ?? s
+    assert s.split_permille == 200
+    s = handle_splitter_mouse(s, rr.hits, left_mouse(drag, 172, sp.y)) ?? s
+    assert s.split_permille == 800
+
+    s = handle_splitter_mouse(s, rr.hits, left_mouse(up, 172, sp.y)) ?? s
+    assert not s.splitter_dragging
+    assert s.split_permille == 800
+}
+
+fn row_text(buf: buffer.Buffer, row: i64, width: i64) -> str {
+    let mut out: [str] = []
+    let mut col = 0
+    while col < width {
+        out.push(cell_symbol(buf, col, row))
+        col += 1
+    }
+    return out.join("")
+}
+
+test "status message is shown in the bottom status bar" {
+    let area = geometry.rect(0, 0, 120, 30)
+    let mut s = init_state(storage.default_path())
+    s.status_message = "MSG-123"
+    let mut buf = buffer.new_buffer(area)
+    let _ = ui.render_node(buf, area, view(s))
+    let top = row_text(buf, 1, 120)
+    let bottom = row_text(buf, 27, 120)
+    assert not top.contains("MSG-123")
+    assert bottom.contains("MSG-123")
+}
+
+// Feeds a key through map_event and update; the second value is true when the app exits.
+fn press(state: AppState, code: event.KeyCode) -> (AppState, bool) {
+    let ev = event.Event.Key(event.KeyEvent { code: code })
+    return match map_event(state, ev) {
+        Some(msg) => match update(state, msg) {
+            app.Transition.Continue(n) => (n, false)
+            app.Transition.Exit(n) => (n, true)
+        }
+        none => (state, false)
+    }
+}
+
+test "escape toggles the menu bar and cursor keys select and run items" {
+    let last = menu_items().len - 1
+    let s0 = init_state(storage.default_path())
+
+    let (s1, exit1) = press(s0, event.KeyCode.Esc)
+    assert not exit1
+    assert is_menu_active(s1)
+    let (s2, _) = press(s1, event.KeyCode.Right)
+    assert s2.menu_index == 1
+    let (s3, _) = press(s2, event.KeyCode.Down)
+    assert is_menu_active(s3)
+    let (s4, exit4) = press(s3, event.KeyCode.Esc)
+    assert not exit4
+    assert not is_menu_active(s4)
+    assert s4.list_state.selected == s0.list_state.selected
+
+    // Left wraps from the first item to Quit.
+    let (s5, _) = press(s1, event.KeyCode.Left)
+    assert s5.menu_index == last
+    let (_, exit6) = press(s5, event.KeyCode.Enter)
+    assert exit6
+
+    // Enter runs the item, and a regular shortcut leaves the menu.
+    let (s7, _) = press(s1, event.KeyCode.Enter)
+    assert match s7.mode {
+        Mode.Add => true
+        _ => false
+    }
+    let (s8, _) = press(s1, event.KeyCode.Char("?"))
+    assert s8.show_help
+    assert not is_menu_active(s8)
+}
+
+test "menu bar keeps the selected item visible and maps clicks" {
+    let area = geometry.rect(0, 0, 60, 24)
+    let mut s = init_state(storage.default_path())
+    let mut buf = buffer.new_buffer(area)
+    let rr = ui.render_node(buf, area, view(s))
+    let first = hit_or_empty(rr.hits, "menu-0")
+    let second = hit_or_empty(rr.hits, "menu-1")
+    assert first.y == 1
+    assert menu_hit_index(rr.hits, geometry.position(first.x, first.y)) == Some(0)
+    assert menu_hit_index(rr.hits, geometry.position(second.x, second.y)) == Some(1)
+    assert menu_hit_index(rr.hits, geometry.position(first.x, first.y + 3)) == none
+
+    let last = menu_items().len - 1
+    let body = hit_or_empty(rr.hits, "body")
+    s.menu_width = body.width
+    s.mode = Mode.Menu
+    s.menu_index = last
+    buffer.clear(buf)
+    let rr_end = ui.render_node(buf, area, view(s))
+    let quit_item = hit_or_empty(rr_end.hits, "menu-{last}")
+    assert quit_item.width == 6
+    assert quit_item.x + quit_item.width <= body.x + body.width
+}
+
+test "unsaved changes are tracked, shown, and confirmed on quit and reload" {
+    let tmp = path.join(fs.temp_dir(), "avocet_todo_dirty_test.json")
+    let _ = storage.save_todos(tmp, [model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "A" }])
+    let clean = select_node_by_key(init_state(tmp), "0.1.0-0")
+    let area = geometry.rect(0, 0, 100, 28)
+    let mut buf = buffer.new_buffer(area)
+    let _ = ui.render_node(buf, area, view(clean))
+    let clean_row = row_text(buf, 25, 100)
+    assert clean_row.contains("TODO")
+    assert not clean_row.contains("[")
+
+    // Submitting an unchanged edit is not a modification.
+    let (editing, _) = press(clean, event.KeyCode.Char("e"))
+    let (unchanged, _) = press(editing, event.KeyCode.Enter)
+    assert not unchanged.dirty
+
+    let (edited, _) = press(clean, event.KeyCode.Char("x"))
+    assert edited.dirty
+    let on_disk = init_state(tmp)
+    assert completed_count(on_disk.items) == 0
+    buffer.clear(buf)
+    let _ = ui.render_node(buf, area, view(edited))
+    assert row_text(buf, 25, 100).contains("[")
+
+    // Quit asks first; Esc cancels and keeps the changes.
+    let (asking, exit1) = press(edited, event.KeyCode.Char("q"))
+    assert not exit1
+    buffer.clear(buf)
+    let _ = ui.render_node(buf, area, view(asking))
+    let mut shows_buttons = false
+    let mut row = 0
+    while row < 28 {
+        let line = row_text(buf, row, 100)
+        if line.contains("Save (y)") and line.contains("Don't Save (n)") and line.contains("Cancel (Esc)") {
+            shows_buttons = true
+        }
+        row += 1
+    }
+    assert shows_buttons
+    let (cancelled, exit2) = press(asking, event.KeyCode.Esc)
+    assert not exit2
+    assert cancelled.dirty
+
+    // Reload asks first; Enter cancels, y discards.
+    let (ask_reload, _) = press(edited, event.KeyCode.Char("r"))
+    let (kept, _) = press(ask_reload, event.KeyCode.Enter)
+    assert kept.dirty
+    let (reloaded, _) = press(ask_reload, event.KeyCode.Char("y"))
+    assert not reloaded.dirty
+    assert completed_count(reloaded.items) == 0
+
+    // n quits without writing.
+    let (_, exit3) = press(asking, event.KeyCode.Char("n"))
+    assert exit3
+    let after_discard = init_state(tmp)
+    assert completed_count(after_discard.items) == 0
+
+    // A failed save keeps the app open with the changes.
+    let mut bad_path = asking
+    bad_path.file_path = path.join(path.join(fs.temp_dir(), "avocet_todo_missing_dir"), "todo.json")
+    let (failed, exit4) = press(bad_path, event.KeyCode.Char("y"))
+    assert not exit4
+    assert failed.dirty
+    assert failed.status_message.starts_with("저장 실패:")
+
+    // y saves and quits; a clean state quits at once.
+    let (_, exit5) = press(asking, event.KeyCode.Char("y"))
+    assert exit5
+    let after_save = init_state(tmp)
+    assert completed_count(after_save.items) == 1
+    let (_, exit6) = press(after_save, event.KeyCode.Char("q"))
+    assert exit6
+
+    let _ = fs.remove_file(tmp)
+}
+
+test "tab switches panes and the focused detail pane scrolls to its last line" {
+    let mut lines: [str] = []
+    let mut i = 0
+    while i < 40 {
+        lines.push("line {i} aaaa bbbb cccc dddd eeee ffff gggg hhhh")
+        i += 1
+    }
+    lines.push("LAST-LINE")
+    let item = model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "A", memo: lines.join("\n") }
+    let mut s = select_node_by_key(AppState { file_path: "unused.json", items: [item] }, "0.1.0-0")
+    let area = geometry.rect(0, 0, 100, 28)
+    let mut buf = buffer.new_buffer(area)
+    let rr = ui.render_node(buf, area, view(s))
+    let detail = hit_or_empty(rr.hits, "detail")
+    s.detail_width = detail.width
+    s.detail_height = detail.height
+
+    let (focused, _) = press(s, event.KeyCode.Tab)
+    assert focused.detail_focused
+    let (down, _) = press(focused, event.KeyCode.Down)
+    assert down.detail_scroll == 1
+    assert down.list_state.selected == s.list_state.selected
+    let (up, _) = press(down, event.KeyCode.Up)
+    assert up.detail_scroll == 0
+    let (paged, _) = press(focused, event.KeyCode.PageDown)
+    assert paged.detail_scroll == detail.height
+    let (paged_back, _) = press(paged, event.KeyCode.PageUp)
+    assert paged_back.detail_scroll == 0
+
+    // Space would toggle completion in the tree; it is ignored here.
+    let (spaced, _) = press(focused, event.KeyCode.Char(" "))
+    assert not spaced.dirty
+
+    let mut end = focused
+    i = 0
+    while i < 20 {
+        let (next, _) = press(end, event.KeyCode.PageDown)
+        end = next
+        i += 1
+    }
+    buffer.clear(buf)
+    let _ = ui.render_node(buf, area, view(end))
+    assert row_text(buf, detail.y + detail.height - 1, 100).contains("LAST-LINE")
+
+    // Tab returns to the tree, where Up/Down move the selection again.
+    let (back, _) = press(end, event.KeyCode.Tab)
+    assert not back.detail_focused
+    let (moved, _) = press(back, event.KeyCode.Up)
+    assert moved.list_state.selected != back.list_state.selected
+
+    // Leaving the menu with Esc always focuses the tree.
+    let (menu, _) = press(focused, event.KeyCode.Esc)
+    let (closed, _) = press(menu, event.KeyCode.Esc)
+    assert not closed.detail_focused
+}
+
+test "cursor keys select dialog buttons and Enter runs the selected one" {
+    let item = model.TodoItem { major: 0, minor: 1, patch: 0, work: 0, title: "A" }
+    let tmp = path.join(fs.temp_dir(), "avocet_todo_dialog_test.json")
+    let _ = storage.save_todos(tmp, [item])
+    let clean = select_node_by_key(init_state(tmp), "0.1.0-0")
+    let (edited, _) = press(clean, event.KeyCode.Char("x"))
+
+    // Reload starts on Cancel; Left selects Discard and wraps back to Cancel.
+    let (reload, _) = press(edited, event.KeyCode.Char("r"))
+    assert reload.dialog_index == 1
+    let (on_discard, _) = press(reload, event.KeyCode.Left)
+    assert on_discard.dialog_index == 0
+    let (wrapped, _) = press(on_discard, event.KeyCode.Left)
+    assert wrapped.dialog_index == 1
+    let (discarded, _) = press(on_discard, event.KeyCode.Enter)
+    assert not discarded.dirty
+    let (kept, _) = press(wrapped, event.KeyCode.Enter)
+    assert kept.dirty
+
+    // Quit: Save, Don't Save, Cancel.
+    let (quit, _) = press(edited, event.KeyCode.Char("q"))
+    assert quit.dialog_index == 0
+    let (dont_save, _) = press(quit, event.KeyCode.Right)
+    let (cancel, _) = press(dont_save, event.KeyCode.Right)
+    let (cancelled, exit1) = press(cancel, event.KeyCode.Enter)
+    assert not exit1
+    assert cancelled.dirty
+    let (_, exit2) = press(dont_save, event.KeyCode.Enter)
+    assert exit2
+    let on_disk = init_state(tmp)
+    assert completed_count(on_disk.items) == 0
+
+    // Delete starts on Delete; Right moves to Cancel.
+    let (del, _) = press(clean, event.KeyCode.Char("d"))
+    assert del.dialog_index == 0
+    let (del_cancel, _) = press(del, event.KeyCode.Right)
+    let (not_deleted, _) = press(del_cancel, event.KeyCode.Enter)
+    assert not_deleted.items.len == 1
+    let (deleted, _) = press(del, event.KeyCode.Enter)
+    assert deleted.items.len == 0
+
+    // Every button is fully visible on an 80-column terminal.
+    let area = geometry.rect(0, 0, 80, 24)
+    for dialog in [reload, quit, del] {
+        let mut buf = buffer.new_buffer(area)
+        let _ = ui.render_node(buf, area, view(dialog))
+        let mut screen = ""
+        let mut row = 0
+        while row < 24 {
+            screen = screen + row_text(buf, row, 80)
+            row += 1
+        }
+        for b in dialog_buttons(dialog.mode) {
+            assert screen.contains("[ {b.label} ]")
+        }
+    }
 
     let _ = fs.remove_file(tmp)
 }

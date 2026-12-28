@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2026"
 
 [dependencies]
-terminal = { git = "https://github.com/avocet-lang/terminal.git" }
+terminal = { path = "../terminal" }

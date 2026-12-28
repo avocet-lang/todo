@@ -4,7 +4,64 @@ use storage
 use tree
 use tui
 
+fn example_json() -> str {
+    return """[
+  {{"major":0,"minor":1,"patch":0,"work":0,"title":"개발 환경 확인","memo":"### 작업 내용\\n- 빌드 실행","completed":true}},
+  {{"major":0,"minor":1,"patch":0,"work":1,"title":"타입 정의","memo":"","completed":false}}
+]"""
+}
+
+fn help_text() -> str {
+    let file = storage.default_path()
+    return """Avocet TODO - 터미널 할 일 관리 앱
+
+사용법:
+  todo            현재 폴더의 {file} 파일을 읽어 앱을 실행합니다.
+  todo --help     이 도움말을 출력합니다. (-h)
+
+데이터 파일:
+  실행한 폴더에 있는 {file} 파일을 읽습니다.
+  파일이 없으면 빈 목록으로 시작하고, 앱에서 저장할 때 만듭니다.
+
+{file} 명세:
+  - UTF-8로 인코딩한 JSON 파일입니다.
+  - 최상위 값은 할 일 객체의 배열입니다. 할 일이 없으면 []로 씁니다.
+  - 아래 7개 필드가 모두 필요합니다. 다른 필드가 있으면 읽기 오류가 납니다.
+
+  필드        타입      설명
+  major       정수      관리번호의 첫째 자리 (0 이상)
+  minor       정수      관리번호의 둘째 자리 (0 이상)
+  patch       정수      관리번호의 셋째 자리 (0 이상)
+  work        정수      관리번호의 작업 번호 (0 이상)
+  title       문자열    한 줄 제목
+  memo        문자열    마크다운 메모. 줄바꿈은 \\n, 내용이 없으면 ""
+  completed   불리언    완료 여부 (true / false)
+
+  - 관리번호는 <major>.<minor>.<patch>-<work> 형식으로 표시합니다. (예: 0.1.0-1)
+  - 관리번호는 항목마다 달라야 합니다. 파일을 읽을 때는 중복을 검사하지 않습니다.
+  - 항목의 순서는 자유입니다. 읽고 저장할 때 관리번호순으로 정렬합니다.
+
+예시:
+{example_json()}"""
+}
+
+fn wants_help(args: [str]) -> bool {
+    // args[0] is the program path.
+    let mut i = 1
+    while i < args.len {
+        if args[i] == "--help" or args[i] == "-h" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 pub fn main() -> i32 {
+    if wants_help(std.env.args()) {
+        println(help_text())
+        return 0
+    }
     match tui.run(storage.default_path()) {
         Ok(_) => return 0
         Err(err) => {
@@ -16,4 +73,26 @@ pub fn main() -> i32 {
 
 test "avocet_pkg smoke" {
     assert storage.default_path() == "todo.json"
+}
+
+test "help option is detected and the documented example is valid" {
+    assert wants_help(["todo", "--help"])
+    assert wants_help(["todo", "-h"])
+    assert not wants_help(["todo"])
+    assert not wants_help(["--help"])
+
+    let text = help_text()
+    assert text.contains(storage.default_path())
+    for field in ["major", "minor", "patch", "work", "title", "memo", "completed"] {
+        assert text.contains("  {field} ")
+    }
+    match storage.decode_todos(example_json()) {
+        Ok(items) => {
+            assert items.len == 2
+            assert items[0].memo == "### 작업 내용\n- 빌드 실행"
+        }
+        Err(_) => {
+            assert false
+        }
+    }
 }

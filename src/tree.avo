@@ -122,16 +122,16 @@ pub fn format_tree_line(node: TreeNode) -> str {
     let indent = "  ".repeat(node.depth)
     if node.is_group {
         let marker = if node.expanded {
-            "v"
+            "⊟"
         } else {
-            ">"
+            "⊞"
         }
         return "{indent}{marker} {node.label}"
     }
     let check = if node.completed {
-        "[x]"
+        "☑"
     } else {
-        "[ ]"
+        "☐"
     }
     return "{indent}{check} {node.label}"
 }
@@ -200,8 +200,8 @@ test "build_tree creates hierarchical nodes in sorted order" {
     assert nodes[5].key == "0.2"
     assert nodes[8].key == "1"
     assert nodes[11].key == "1.0.0-0"
-    assert format_tree_line(nodes[0]) == "v 0"
-    assert format_tree_line(nodes[3]) == "      [x] 0.1.0-0 setup"
+    assert format_tree_line(nodes[0]) == "⊟ 0"
+    assert format_tree_line(nodes[3]) == "      ☑ 0.1.0-0 setup"
 }
 
 test "build_tree respects collapsed groups and toggle_group" {
@@ -217,7 +217,7 @@ test "build_tree respects collapsed groups and toggle_group" {
     assert nodes.len == 5
     assert nodes[0].key == "0"
     assert nodes[0].expanded == false
-    assert format_tree_line(nodes[0]) == "> 0"
+    assert format_tree_line(nodes[0]) == "⊞ 0"
     assert nodes[1].key == "1"
 
     collapsed = toggle_group(collapsed, "0")
